@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-11-30
+
 ### Added
 
 - **Parquet written on the client:** `df.write.option("clientSideWrite", True).parquet(path)`
@@ -75,8 +77,10 @@ All notable changes to this project are documented in this file. The format is b
   growing schema for every document, so an object keyed by ids made it quadratic: 10 GB of patient
   forms (62,481 documents with 90 unique keys each) took 4.5 hours, long enough for the access
   token to expire before the next statement. With such objects inferred as MAPs (above) the same
-  10 GB loads in under 3 minutes (162 s on an M-series Mac), and the client peaked at 0.6 GB
-  for the load plus a client-side Parquet write of the result. (Ids used as top-level keys
+  10 GB loads in minutes: inference runs at a steady 3.4 ms per document (about 3.5 minutes for
+  the 62,481), and the whole read took 5 to 8 minutes on an M-series Mac shared with other heavy
+  work (load average around 100). The client peaked at 0.6 GB for the load plus a client-side
+  Parquet write of the result. (Ids used as top-level keys
   still grow the schema, as they would in Spark: every top-level key is a column.)
 - **Empty strings and empty objects infer as Spark infers them:** `""` is a null (so a field that
   is `""` in some documents and a number in others is a number, and `""` reads as NULL), and a
