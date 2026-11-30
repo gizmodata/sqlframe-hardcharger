@@ -591,6 +591,12 @@ class HardchargerDataFrameReader(
         try:
             if inferrer is not None:
                 structure = inferrer.structure()
+                if not structure:
+                    # Every top-level field was only ever {}: Spark drops them all and gives a
+                    # DataFrame with no columns, as it does for empty input.
+                    self.session._cur.execute(f"DROP TABLE IF EXISTS {staging_table}")
+                    self.session._last_loaded_file = path  # type: ignore
+                    return self.session.createDataFrame(data=[])
                 map_fields = inferrer.map_fields()
                 if map_fields:
                     logger.info(
@@ -706,8 +712,11 @@ class HardchargerDataFrameReader(
 _CLIENT_WRITE_OWN_FILES = re.compile(r"^(part-.*\.parquet|\..*\.crc|_SUCCESS|_committed_.*|_started_.*)$")
 _CLIENT_WRITE_HARMLESS_FILES = {".DS_Store", "desktop.ini", "Thumbs.db", "_metadata", "_common_metadata"}
 
-# A URL scheme (two or more letters, so a Windows drive letter isn't one).
-_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:")
+# A URL: a scheme of two or more letters (so a Windows drive letter isn't one) and a slash
+# ("s3://...", "dbfs:/..."); "run:1/out" is a relative path.
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:/")
+# Folders this writer leaves inside a target when a process dies mid-append.
+_CLIENT_WRITE_OWN_FOLDERS = re.compile(r"^\.sqlframe-hardcharger-staging-[0-9a-f]+$")
 
 # How much of a result a client-side write fetches at a time, estimated from each row's size as
 # text. The server sizes result batches by rows only (result_batch_rows, 122,880 by default),
@@ -747,7 +756,12 @@ def _copy_options_sql(options: t.Dict[str, t.Any]) -> str:
     unless they are plain words or numbers (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 1)."""
     parts = []
     for name, value in options.items():
-        if value is None:
+        if value is None or value == []:
+            continue
+        if name == "partitionBy":
+            # Spark's partitionBy("a", "b") is DuckDB's PARTITION_BY (a, b).
+            columns = [value] if isinstance(value, str) else list(value)
+            parts.append(f"PARTITION_BY ({', '.join(_quote_identifier(str(column)) for column in columns)})")
             continue
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(name)):
             raise ValueError(f"Invalid write option name: {name!r}")
@@ -788,9 +802,10 @@ def _foreign_entries(folder: str) -> t.List[str]:
     named as a Parquet write (or the OS) names its files."""
     foreign = []
     for entry in os.scandir(folder):
-        own = entry.is_file(follow_symlinks=False) and (
-            _CLIENT_WRITE_OWN_FILES.match(entry.name) or entry.name in _CLIENT_WRITE_HARMLESS_FILES
-        )
+        own = (
+            entry.is_file(follow_symlinks=False)
+            and (_CLIENT_WRITE_OWN_FILES.match(entry.name) or entry.name in _CLIENT_WRITE_HARMLESS_FILES)
+        ) or (entry.is_dir(follow_symlinks=False) and bool(_CLIENT_WRITE_OWN_FOLDERS.match(entry.name)))
         if not own:
             foreign.append(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else ""))
     return sorted(foreign)
@@ -823,22 +838,36 @@ def _plan_client_side_write(
     write_mode = _normalize_mode(mode=mode)
 
     path = "" if path is None else str(path)
-    if path.startswith("file://"):
-        path = path[len("file://") :]
-    if not path.strip():
-        raise ValueError("clientSideWrite needs a path")
-    if _URL_SCHEME.match(path):
+    local = path
+    if path[:5].lower() == "file:":
+        # file:/abs, file:///abs and file://localhost/abs (percent-encoded) are local paths.
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(path)
+        if parsed.netloc not in ("", "localhost"):
+            raise ValueError(f"clientSideWrite writes to this machine; {path!r} names host {parsed.netloc!r}")
+        local = urllib.parse.unquote(parsed.path)
+    elif _URL_SCHEME.match(path):
         raise ValueError(
             f"clientSideWrite writes to the client's file system; {path!r} is a URL "
             "(leave clientSideWrite off to have the server write it)"
         )
-    target = os.path.abspath(os.path.expanduser(path))
+    if not local.strip():
+        raise ValueError("clientSideWrite needs a path")
+    target = os.path.abspath(os.path.expanduser(local))
     exists = os.path.lexists(target)
     if exists:
         if os.path.islink(target):
-            raise FileExistsError(
-                f"{path} is a symbolic link; give the folder it points to ({os.path.realpath(target)})"
-            )
+            if write_mode == "ignore":
+                return _ClientWritePlan(path, target, write_mode, codec, "", max_records, exists, True)
+            if write_mode == "append" and os.path.isdir(target):
+                target = os.path.realpath(target)  # append writes into the folder the link names
+            elif write_mode == "error":
+                raise FileExistsError(f"Path already exists: {path}")
+            else:
+                raise FileExistsError(
+                    f"{path} is a symbolic link; give the folder it points to ({os.path.realpath(target)})"
+                )
         if not os.path.isdir(target):
             if write_mode == "ignore":
                 return _ClientWritePlan(path, target, write_mode, codec, "", max_records, exists, True)
@@ -864,18 +893,22 @@ def _plan_client_side_write(
     )
 
 
-def _write_client_side_from_table(cur: t.Any, table: str, plan: _ClientWritePlan) -> int:
-    """Fetch ``table`` (a temporary table this writer created and may alter) and write it as
-    ``plan`` says, as Spark lays files out: a folder of ``part-00000-<id>-c000<ext>`` files (the
-    ``cNNN`` counter rolls with ``maxRecordsPerFile``) and an empty ``_SUCCESS``.
+class _StagedWrite(t.NamedTuple):
+    plan: _ClientWritePlan
+    staging: str
+    created_parents: t.List[str]
+    rows: int
+
+
+def _stage_client_side_write(cur: t.Any, table: str, plan: _ClientWritePlan) -> _StagedWrite:
+    """Fetch ``table`` (a temporary table this writer created) and write it, as Spark lays files
+    out, into a staging folder: ``part-00000-<id>-c000<ext>`` files (the ``cNNN`` counter rolls
+    with ``maxRecordsPerFile``) and an empty ``_SUCCESS``. Nothing at the target changes; on any
+    failure the staging folder (and any parent folder made for it) is removed.
 
     Rows are fetched in rowid ranges whose estimated size (each row's length as text, added up
-    by the server) is about ``_CLIENT_WRITE_PAGE_BYTES``, so client memory stays near that
-    however the row sizes vary; a single row larger than that is fetched on its own.
-
-    Files go to a staging folder first. A new or overwritten target is swapped in at the end (the
-    old folder is renamed aside, and put back if anything fails, Ctrl-C included); an append moves
-    its files into the folder at the end, all of them or none. Returns the rows written."""
+    by the server) is about ``_CLIENT_WRITE_PAGE_BYTES``; a single row larger than that is
+    fetched on its own."""
     import pyarrow.parquet as pa_parquet
 
     target = plan.target
@@ -892,14 +925,11 @@ def _write_client_side_from_table(cur: t.Any, table: str, plan: _ClientWritePlan
         staging = os.path.join(target, f".sqlframe-hardcharger-staging-{token}")
     else:
         staging = os.path.join(parent, f".{os.path.basename(target)}.sqlframe-hardcharger-{token}")
-    backup = os.path.join(parent, f".{os.path.basename(target)}.sqlframe-hardcharger-old-{token}")
     os.makedirs(staging)
     write_id = uuid.uuid4()
     rows = files = 0
-    backed_up = committed = False
-    moved: t.List[str] = []
     try:
-        # A user column named rowid would hide DuckDB's rowid: rename it while paging.
+        # A user column named rowid would hide DuckDB's rowid: rename it while paging, and back.
         cur.execute(f"DESCRIBE {table}")
         columns = [row[0] for row in cur.fetchall()]
         renamed = [name for name in columns if name.lower() == "rowid"]
@@ -908,75 +938,106 @@ def _write_client_side_from_table(cur: t.Any, table: str, plan: _ClientWritePlan
             cur.execute(f"ALTER TABLE {table} RENAME COLUMN {_quote_identifier(renamed[0])} TO {_PAGING_ROWID_COLUMN}")
             cur.fetchall()
             select_list = f"* RENAME ({_PAGING_ROWID_COLUMN} AS {_quote_identifier(renamed[0])})"
-        cur.execute(f"SELECT count(*) FROM {table}")
-        total_rows = cur.fetchall()[0][0]
-        row_alias = "__sqlframe_hardcharger_row"
-        cur.execute(
-            f"SELECT min(rowid) AS start FROM ("
-            f"SELECT rowid, sum(strlen(CAST({row_alias} AS VARCHAR))) "
-            f"OVER (ORDER BY rowid ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before "
-            f"FROM {table} AS {row_alias}) "
-            f"GROUP BY floor(coalesce(before, 0) / {_CLIENT_WRITE_PAGE_BYTES}) ORDER BY start"
-        )
-        starts = [row[0] for row in cur.fetchall()] or [0]
-        bounds = list(zip(starts, starts[1:] + [total_rows]))
-
-        writer: t.Any = None
-        in_file = 0
-        schema: t.Any = None
-
-        def open_file(counter: int) -> t.Any:
-            name = f"part-00000-{write_id}-c{counter:03d}{plan.extension}"
-            return pa_parquet.ParquetWriter(
-                where=os.path.join(staging, name), schema=schema, compression=plan.codec or "none"
-            )
-
         try:
-            for start, stop in bounds:
-                cur.execute(
-                    f"SELECT {select_list} FROM {table} AS __sqlframe_hardcharger_page "
-                    # Qualified: a renamed user column "rowid" in the output would win an unqualified one.
-                    f"WHERE __sqlframe_hardcharger_page.rowid >= {start} AND __sqlframe_hardcharger_page.rowid < {stop} "
-                    "ORDER BY __sqlframe_hardcharger_page.rowid"
+            cur.execute(f"SELECT count(*) FROM {table}")
+            total_rows = cur.fetchall()[0][0]
+            row_alias = "__sqlframe_hardcharger_row"
+            cur.execute(
+                f"SELECT min(rowid) AS start FROM ("
+                f"SELECT rowid, sum(strlen(CAST({row_alias} AS VARCHAR))) "
+                f"OVER (ORDER BY rowid ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before "
+                f"FROM {table} AS {row_alias}) "
+                f"GROUP BY floor(coalesce(before, 0) / {_CLIENT_WRITE_PAGE_BYTES}) ORDER BY start"
+            )
+            starts = [row[0] for row in cur.fetchall()] or [0]
+            bounds = list(zip(starts, starts[1:] + [total_rows]))
+
+            writer: t.Any = None
+            in_file = 0
+            schema: t.Any = None
+
+            def open_file(counter: int) -> t.Any:
+                name = f"part-00000-{write_id}-c{counter:03d}{plan.extension}"
+                return pa_parquet.ParquetWriter(
+                    where=os.path.join(staging, name), schema=schema, compression=plan.codec or "none"
                 )
-                page = cur.fetch_arrow_table()
-                if schema is None:
-                    schema = page.schema
-                for batch in page.to_batches():
-                    offset = 0
-                    while offset < batch.num_rows:
-                        if writer is None:
-                            writer = open_file(counter=files)
-                            files += 1
-                            in_file = 0
-                        take = batch.num_rows - offset
-                        if plan.max_records:
-                            take = min(take, plan.max_records - in_file)
-                        writer.write_batch(batch.slice(offset=offset, length=take))
-                        offset += take
-                        in_file += take
-                        rows += take
-                        if plan.max_records and in_file >= plan.max_records:
-                            writer.close()
-                            writer = None
-                del page
-            if files == 0:
-                if schema is None:
-                    cur.execute(f"SELECT {select_list} FROM {table} LIMIT 0")
-                    schema = cur.fetch_arrow_table().schema
-                # No rows: Spark still writes one file holding the schema.
-                writer = open_file(counter=0)
-                files = 1
+
+            try:
+                for start, stop in bounds:
+                    cur.execute(
+                        f"SELECT {select_list} FROM {table} AS __sqlframe_hardcharger_page "
+                        # Qualified: a renamed user column "rowid" in the output would win an unqualified one.
+                        f"WHERE __sqlframe_hardcharger_page.rowid >= {start} "
+                        f"AND __sqlframe_hardcharger_page.rowid < {stop} "
+                        "ORDER BY __sqlframe_hardcharger_page.rowid"
+                    )
+                    page = cur.fetch_arrow_table()
+                    if schema is None:
+                        schema = page.schema
+                    for batch in page.to_batches():
+                        offset = 0
+                        while offset < batch.num_rows:
+                            if writer is None:
+                                writer = open_file(counter=files)
+                                files += 1
+                                in_file = 0
+                            take = batch.num_rows - offset
+                            if plan.max_records:
+                                take = min(take, plan.max_records - in_file)
+                            writer.write_batch(batch.slice(offset=offset, length=take))
+                            offset += take
+                            in_file += take
+                            rows += take
+                            if plan.max_records and in_file >= plan.max_records:
+                                writer.close()
+                                writer = None
+                    del page
+                if files == 0:
+                    if schema is None:
+                        cur.execute(f"SELECT {select_list} FROM {table} LIMIT 0")
+                        schema = cur.fetch_arrow_table().schema
+                    # No rows: Spark still writes one file holding the schema.
+                    writer = open_file(counter=0)
+                    files = 1
+            finally:
+                if writer is not None:
+                    writer.close()
         finally:
-            if writer is not None:
-                writer.close()
+            if renamed:
+                with contextlib.suppress(Exception):
+                    cur.execute(
+                        f"ALTER TABLE {table} RENAME COLUMN {_PAGING_ROWID_COLUMN} TO {_quote_identifier(renamed[0])}"
+                    )
+                    cur.fetchall()
         if rows != total_rows:
             raise RuntimeError(
                 f"Client-side write read {rows} row(s) of {total_rows}; nothing was written to {plan.path}"
             )
         open(os.path.join(staging, "_SUCCESS"), "w").close()
+    except BaseException:
+        _abort_client_side_write(staged=_StagedWrite(plan, staging, created_parents, rows))
+        raise
+    return _StagedWrite(plan=plan, staging=staging, created_parents=created_parents, rows=rows)
 
-        if plan.mode == "append" and plan.exists:
+
+def _abort_client_side_write(staged: _StagedWrite) -> None:
+    """Remove a staged write that won't be committed, and parent folders made for it."""
+    shutil.rmtree(staged.staging, ignore_errors=True)
+    for folder in staged.created_parents:
+        with contextlib.suppress(OSError):
+            os.rmdir(folder)
+
+
+def _commit_client_side_write(staged: _StagedWrite) -> None:
+    """Move a staged write into place. An append moves all of its files into the folder or none.
+    A new or overwritten target is swapped in: an existing folder is checked again (the fetch may
+    have taken hours), set aside, and put back if the swap fails, Ctrl-C included. If something
+    else appeared at the target meanwhile (another writer), it is left alone, and the error says
+    where the set-aside folder is. Any failure removes the staging folder."""
+    plan, staging, target = staged.plan, staged.staging, staged.plan.target
+    if plan.mode == "append" and plan.exists:
+        moved: t.List[str] = []
+        try:
             for name in sorted(os.listdir(staging), key=lambda n: n == "_SUCCESS"):
                 destination = os.path.join(target, name)
                 if name != "_SUCCESS" and os.path.lexists(destination):
@@ -984,46 +1045,64 @@ def _write_client_side_from_table(cur: t.Any, table: str, plan: _ClientWritePlan
                 os.replace(os.path.join(staging, name), destination)
                 moved.append(name)
             os.rmdir(staging)
-        else:
-            if plan.mode == "overwrite" and os.path.lexists(target):
-                # Checked again: the fetch may have taken hours.
-                if os.path.islink(target) or not os.path.isdir(target):
-                    raise FileExistsError(f"{plan.path} changed during the write; nothing was replaced")
-                foreign = _foreign_entries(folder=target)
-                if foreign:
-                    raise FileExistsError(
-                        f"Refusing to overwrite {plan.path}: things a parquet write didn't make appeared "
-                        f"during the write ({', '.join(foreign[:5])})"
-                    )
-                os.rename(target, backup)
-                backed_up = True
-            os.rename(staging, target)
-        committed = True
-    except BaseException:
-        if plan.mode == "append" and plan.exists:
+        except BaseException:
             for name in moved:  # all or none: take back what was moved in
-                with contextlib.suppress(OSError):
-                    if name == "_SUCCESS":
-                        continue
-                    os.remove(os.path.join(target, name))
-        if backed_up and not committed:
-            with contextlib.suppress(OSError):
-                if os.path.lexists(target):
-                    shutil.rmtree(target)
+                if name != "_SUCCESS":
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(target, name))
+            _abort_client_side_write(staged=staged)
+            raise
+        return
+
+    parent = os.path.dirname(target)
+    backup = os.path.join(parent, f".{os.path.basename(target)}.sqlframe-hardcharger-old-{uuid.uuid4().hex[:12]}")
+    backed_up = False
+    try:
+        if plan.mode == "overwrite" and os.path.lexists(target):
+            if os.path.islink(target) or not os.path.isdir(target):
+                raise FileExistsError(f"{plan.path} changed during the write; nothing was replaced")
+            foreign = _foreign_entries(folder=target)
+            if foreign:
+                raise FileExistsError(
+                    f"Refusing to overwrite {plan.path}: things a parquet write didn't make appeared "
+                    f"during the write ({', '.join(foreign[:5])})"
+                )
+            os.rename(target, backup)
+            backed_up = True
+        os.rename(staging, target)
+    except BaseException as failure:
+        _abort_client_side_write(staged=staged)
+        if backed_up:
+            if os.path.lexists(target):
+                # Not ours: another writer put something there between our two renames.
+                raise FileExistsError(
+                    f"{plan.path} was written by something else during this write; it was left as it is, "
+                    f"and the previous data is at {backup}"
+                ) from failure
+            try:
                 os.rename(backup, target)
-        shutil.rmtree(staging, ignore_errors=True)
-        for folder in created_parents:
-            with contextlib.suppress(OSError):
-                os.rmdir(folder)
+            except OSError as restore_failure:
+                raise OSError(
+                    f"Writing {plan.path} failed ({failure}), and putting the previous data back failed too "
+                    f"({restore_failure}): it is at {backup}"
+                ) from failure
         raise
     if backed_up:
         try:
             shutil.rmtree(backup)
-        except OSError as exc:
+        except BaseException as cleanup:
             logger.warning(
-                "Wrote %s, but could not remove the previous data set aside at %s: %s", plan.path, backup, exc
+                "Wrote %s, but the previous data set aside at %s was not removed: %r", plan.path, backup, cleanup
             )
-    return rows
+            if isinstance(cleanup, KeyboardInterrupt):
+                raise
+
+
+def _write_client_side_from_table(cur: t.Any, table: str, plan: _ClientWritePlan) -> int:
+    """Stage ``table`` as Parquet files and move them into place; returns the rows written."""
+    staged = _stage_client_side_write(cur=cur, table=table, plan=plan)
+    _commit_client_side_write(staged=staged)
+    return staged.rows
 
 
 class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "HardchargerDataFrame"]):
@@ -1066,6 +1145,7 @@ class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "Har
         client_side = _truthy(all_options.pop("clientSideWrite", False))
         session = self._df.session
         plan: t.Optional[_ClientWritePlan] = None
+        server_skip = False
         if client_side:
             plan = _plan_client_side_write(
                 path=path, mode=write_mode, file_format=file_format, options={**all_options, "partitionBy": partitionBy}
@@ -1076,8 +1156,11 @@ class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "Har
             if partitionBy:
                 raise NotImplementedError("partitionBy is not supported for files the server writes")
             _copy_options_sql(options={"format": file_format or "parquet", **all_options})  # validate now
+            # The same existence check df.write.parquet(path) makes, before anything changes.
+            _, server_skip = self._validate_mode(str(path), write_mode)
         if write_mode == "ignore" and session.catalog.tableExists(name):
             return self
+        files_wanted = (plan is not None and not plan.skip) or (plan is None and not server_skip)
         if write_mode == "error" and session.catalog.tableExists(name):
             raise FileExistsError(f"Table {name} already exists (mode error); nothing was written")
 
@@ -1091,18 +1174,28 @@ class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "Har
         try:
             snapshot_df = session._dataframe_over_table(table_name=snapshot)
             table_mode = "overwrite" if write_mode == "overwrite" else ("append" if write_mode == "append" else None)
-            _BaseDataFrameWriter.saveAsTable(snapshot_df.write, name=name, mode=table_mode)
-            if plan is not None:
-                if not plan.skip:
-                    with session._conn.cursor() as cur:
-                        rows = _write_client_side_from_table(cur=cur, table=snapshot, plan=plan)
-                    logger.info("Wrote %d row(s) of table %s to %s client-side", rows, name, plan.path)
-            else:
+            # What can fail for outside reasons (the fetch, the Parquet write, the server's COPY)
+            # runs before the table changes. Client-side, the files are staged first and moved
+            # into place after the table statement; if that statement fails, they are dropped.
+            staged: t.Optional[_StagedWrite] = None
+            if plan is not None and files_wanted:
+                with session._conn.cursor() as cur:
+                    staged = _stage_client_side_write(cur=cur, table=snapshot, plan=plan)
+            elif plan is None and files_wanted:
                 self._copy_to_server_path(
                     sql=f"SELECT * FROM {snapshot}",
                     path=str(path),
                     options={"format": file_format or "parquet", **all_options},
                 )
+            try:
+                _BaseDataFrameWriter.saveAsTable(snapshot_df.write, name=name, mode=table_mode)
+            except BaseException:
+                if staged is not None:
+                    _abort_client_side_write(staged=staged)
+                raise
+            if staged is not None:
+                _commit_client_side_write(staged=staged)
+                logger.info("Wrote %d row(s) of table %s to %s client-side", staged.rows, name, staged.plan.path)
         finally:
             with contextlib.suppress(Exception):
                 session._cur.execute(f"DROP TABLE IF EXISTS {snapshot}")

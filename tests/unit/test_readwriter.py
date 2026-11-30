@@ -264,5 +264,5 @@ def test_size_writes_cardinality_for_arrays_and_maps():
 
     dialect = for_hardcharger(DuckDB())
     assert dialect.generate(sqlglot.parse_one("SELECT size(m), array_size(l)", read="spark")) == (
-        "SELECT CARDINALITY(m), CARDINALITY(l)"
+        "SELECT CAST(CARDINALITY(m) AS BIGINT), CAST(CARDINALITY(l) AS BIGINT)"
     )

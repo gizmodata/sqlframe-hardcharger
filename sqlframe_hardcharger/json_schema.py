@@ -61,8 +61,8 @@ from sqlglot import exp
 #   "BIGINT" | "DOUBLE" | "BOOLEAN" | "VARCHAR" | "JSON"
 #   ("array", elem)              -> Spark ArrayType
 #   ("struct", {name: type...})  -> Spark StructType. While inferring, a third element
-#                                   (objects, {name: occurrences}, total occurrences)
-#                                   counts how often each key appeared, for the MAP rule.
+#                                   (objects with keys, total key appearances) counts how
+#                                   often its keys appeared, for the MAP rule.
 #   ("map", value_type)          -> Spark MapType(StringType, value_type): an object whose
 #                                   keys are data (see map_inference_threshold)
 InferredType = t.Union[None, str, t.Tuple[t.Any, ...]]
@@ -122,16 +122,48 @@ def infer_value_type(value: t.Any, map_threshold: t.Optional[int] = DEFAULT_MAP_
         return ("array", element)
     if isinstance(value, dict):
         fields = {key: infer_value_type(value=item, map_threshold=map_threshold) for key, item in value.items()}
-        return ("struct", fields, (1, dict.fromkeys(fields, 1), len(fields)))
+        if _should_fold(fields=fields, objects=1, total=len(fields), map_threshold=map_threshold):
+            return _fold_to_map(value_type=None, fields=fields.values(), map_threshold=map_threshold)
+        # An empty object isn't counted: it says nothing about which keys recur (Spark ignores it).
+        return ("struct", fields, (1 if fields else 0, len(fields)))
     raise TypeError(f"Unsupported JSON value type: {type(value).__name__}")
 
 
-def _struct_stats(node: t.Any) -> t.Tuple[int, t.Dict[str, int], int]:
-    """(objects seen, {key: objects it appeared in}, total appearances) of a struct node; a
-    struct built without them (by hand, in tests) counts as one object."""
+def _shape(inferred: InferredType) -> t.Any:
+    """An inferred type without the key statistics, hashable, for comparing value types."""
+    if not isinstance(inferred, tuple):
+        return inferred
+    if inferred[0] == "struct":
+        return ("struct", tuple(sorted((name, _shape(child)) for name, child in inferred[1].items())))
+    return (inferred[0], _shape(inferred[1]))
+
+
+def _value_types_agree(fields: t.Iterable[InferredType]) -> bool:
+    """DuckDB's "similar types" condition for a MAP: every value has the same type (structs with
+    the same fields and types, or one scalar type), integers and floats counting as one."""
+    shapes = {_shape(child) for child in fields if child is not None}
+    return len(shapes) <= 1 or shapes <= {"BIGINT", "DOUBLE"}
+
+
+def _should_fold(fields: t.Dict[str, InferredType], objects: int, total: int, map_threshold: t.Optional[int]) -> bool:
+    """DuckDB read_json's rule for inferring a MAP instead of a struct: more than
+    ``map_threshold`` distinct keys, and either the values all have one type (any number of
+    objects, one included) or each key appears in fewer than FIELD_APPEARANCE_THRESHOLD of the
+    objects on average (the keys are data: ids, dates)."""
+    if map_threshold is None or len(fields) <= map_threshold:
+        return False
+    if total < FIELD_APPEARANCE_THRESHOLD * len(fields) * objects:
+        return True
+    return _value_types_agree(fields=fields.values())
+
+
+def _struct_stats(node: t.Any) -> t.Tuple[int, int]:
+    """(objects seen with at least one key, total key appearances) of a struct node: the average
+    appearance of its keys is total / (keys * objects). A struct built without them (by hand, in
+    tests) counts as one object."""
     if len(node) > 2:
         return node[2]
-    return 1, dict.fromkeys(node[1], 1), len(node[1])
+    return (1 if node[1] else 0), len(node[1])
 
 
 def _fold_to_map(
@@ -160,33 +192,31 @@ def merge_types(
         return right
     if right is None:
         return left
-    if left == right:
+    if left == right and not isinstance(left, tuple):
+        # Only for scalars: two equal structs still have to be merged so that the second one's
+        # keys are counted (the MAP rule depends on every object being counted).
         return left
     left_kind = _kind(left)
     right_kind = _kind(right)
     if left_kind == "struct" and right_kind == "struct":
-        left_fields = t.cast(t.Tuple[str, t.Dict[str, InferredType]], left)[1]
-        right_fields = t.cast(t.Tuple[str, t.Dict[str, InferredType]], right)[1]
-        merged = dict(left_fields)
+        # ``left`` is the running schema, which only this inference holds, and ``right`` the type
+        # of one document's value: ``left``'s dicts are updated in place, so a merge costs what
+        # the document holds, not what the schema has accumulated.
+        merged = t.cast(tuple, left)[1]
+        right_fields = t.cast(tuple, right)[1]
         for name, right_type in right_fields.items():
             merged[name] = merge_types(left=merged.get(name), right=right_type, map_threshold=map_threshold)
-        left_objects, left_counts, left_total = _struct_stats(node=left)
-        right_objects, right_counts, right_total = _struct_stats(node=right)
-        counts = dict(left_counts)
-        for name, count in right_counts.items():
-            counts[name] = counts.get(name, 0) + count
+        left_objects, left_total = _struct_stats(node=left)
+        right_objects, right_total = _struct_stats(node=right)
         objects = left_objects + right_objects
         total = left_total + right_total
-        # DuckDB's rule: many keys, each in few of the objects seen here (ids or dates as keys).
-        # Judged on every object seen at this position, so one sparse or empty object can't fold
-        # a wide struct whose keys recur, and the order of the documents doesn't matter.
-        if (
-            map_threshold is not None
-            and len(merged) > map_threshold
-            and total < FIELD_APPEARANCE_THRESHOLD * len(merged) * objects
-        ):
+        # DuckDB's rule, on every object seen at this position: many keys whose values share one
+        # type, or many keys each in few of the objects (ids or dates as keys). Every object is
+        # counted, empty ones aside, so one sparse object, or any number of empty ones, can't fold
+        # a wide struct whose keys recur.
+        if _should_fold(fields=merged, objects=objects, total=total, map_threshold=map_threshold):
             return _fold_to_map(value_type=None, fields=merged.values(), map_threshold=map_threshold)
-        return ("struct", merged, (objects, counts, total))
+        return ("struct", merged, (objects, total))
     if left_kind == "map" and right_kind == "map":
         return (
             "map",
@@ -196,7 +226,7 @@ def merge_types(
         map_type, struct_type = (left, right) if left_kind == "map" else (right, left)
         return _fold_to_map(
             value_type=t.cast(tuple, map_type)[1],
-            fields=t.cast(t.Tuple[str, t.Dict[str, InferredType]], struct_type)[1].values(),
+            fields=t.cast(tuple, struct_type)[1].values(),
             map_threshold=map_threshold,
         )
     if left_kind == "array" and right_kind == "array":
@@ -261,11 +291,20 @@ def to_from_json_structure(inferred: InferredType) -> t.Any:
         return to_duckdb_type(inferred)
     # Spark drops a field whose type has no fields left (only {} seen, or arrays of those):
     # DuckDB's from_json refuses an empty object in the structure, and there's nothing to read.
-    return {
-        name: to_from_json_structure(inferred[1][name])
-        for name in sorted(inferred[1])
-        if not _is_empty_struct(inferred=inferred[1][name])
-    }
+    names = _kept_field_names(inferred=inferred)
+    if names is None:
+        return "JSON"
+    return {name: to_from_json_structure(inferred[1][name]) for name in names}
+
+
+def _kept_field_names(inferred: t.Any) -> t.Optional[t.List[str]]:
+    """The field names of a struct that become columns, sorted as Spark sorts them: Spark drops
+    a field named "" and one whose type has no fields left ({} only). None when two names differ
+    only in case, which a DuckDB struct can't hold: that object stays JSON text."""
+    names = [name for name in sorted(inferred[1]) if name != "" and not _is_empty_struct(inferred=inferred[1][name])]
+    if len({name.lower() for name in names}) != len(names):
+        return None
+    return names
 
 
 def _is_empty_struct(inferred: InferredType) -> bool:
@@ -296,9 +335,10 @@ def to_duckdb_type(inferred: InferredType) -> str:
         return f"{to_duckdb_type(inferred[1])}[]"
     if inferred[0] == "map":
         return f"MAP(VARCHAR, {to_duckdb_type(inferred[1])})"
-    if not inferred[1]:
+    names = _kept_field_names(inferred=inferred)
+    if not names:
         return "JSON"
-    fields = ", ".join(f"{_quote_identifier(name)} {to_duckdb_type(inferred[1][name])}" for name in sorted(inferred[1]))
+    fields = ", ".join(f"{_quote_identifier(name)} {to_duckdb_type(inferred[1][name])}" for name in names)
     return f"STRUCT({fields})"
 
 
@@ -467,7 +507,13 @@ class JsonSchemaInferrer:
                 "Could not infer any columns: no JSON object with at least one key was seen "
                 f"in the {self.documents_sampled} sampled document(s)."
             )
-        return to_from_json_structure(budgeted)
+        # The top level: one column per key, Spark's way (no "" key, no {}-only field). Keys that
+        # differ only in case are left to the reader, which refuses them with a clear message.
+        return {
+            name: to_from_json_structure(budgeted[1][name])
+            for name in sorted(budgeted[1])
+            if name != "" and not _is_empty_struct(inferred=budgeted[1][name])
+        }
 
     def map_fields(self) -> t.List[str]:
         """Dotted paths of the objects inferred as MAPs that stay MAPs after the

@@ -26,10 +26,12 @@ class HardchargerDuckDBGenerator(DuckDB.Generator):  # type: ignore[valid-type,m
     def arraysize_sql(self, expression: exp.ArraySize) -> str:
         # Spark's size() takes arrays and maps; DuckDB's ARRAY_LENGTH (sqlglot's default) refuses
         # a MAP with a Binder Error, while CARDINALITY counts the entries of both (NULL for NULL).
-        # The column's type isn't known here, so write the one that works for either.
+        # The column's type isn't known here, so write the one that works for either. CARDINALITY
+        # returns UBIGINT, which turns size(a) - 1 on an empty array into an overflow and which
+        # SQLFrame can't name in a schema, so cast it to the signed type ARRAY_LENGTH returned.
         if expression.args.get("expression") is not None:
             return super().arraysize_sql(expression)
-        return self.func("CARDINALITY", expression.this)
+        return f"CAST({self.func('CARDINALITY', expression.this)} AS BIGINT)"
 
 
 def for_hardcharger(dialect: Dialect) -> Dialect:

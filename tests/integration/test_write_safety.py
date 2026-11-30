@@ -318,3 +318,126 @@ class TestSmallerThings:
         with pytest.raises(ValueError, match="maxRecordsPerFile"):
             _client(df=three).option("maxRecordsPerFile", value).parquet(str(tmp_path / "out"))
         assert os.listdir(tmp_path) == []
+
+
+class TestSecondReview:
+    def test_server_side_save_as_table_respects_an_existing_path(self, session, numbers, three, tmp_path):
+        out = tmp_path / "server.parquet"
+        first = f"sat_{uuid.uuid4().hex[:8]}"
+        numbers.write.format("parquet").option("path", str(out)).saveAsTable(first)
+
+        second = f"sat_{uuid.uuid4().hex[:8]}"
+        with pytest.raises(FileExistsError, match="Path already exists"):
+            three.write.format("parquet").option("path", str(out)).saveAsTable(second)
+        assert not session.catalog.tableExists(second)
+        assert _rows(folder=out) == 10
+
+        third = f"sat_{uuid.uuid4().hex[:8]}"
+        three.write.format("parquet").option("path", str(out)).mode("ignore").saveAsTable(third)
+        assert _rows(folder=out) == 10  # the file is kept; the new table is made
+
+    def test_a_failing_file_write_leaves_the_table_as_it_was(self, session, tmp_path):
+        name = f"sat_{uuid.uuid4().hex[:8]}"
+        session._cur.execute(f"CREATE TABLE {name} AS SELECT range AS n, INTERVAL 1 DAY AS i FROM range(10)")
+        df = session.table(name)
+        writer = df.write.format("parquet").option("path", str(tmp_path / "out")).option("clientSideWrite", True)
+
+        for _ in range(2):
+            with pytest.raises(Exception, match="(?i)interval"):
+                writer.mode("append").saveAsTable(name)
+            session._cur.execute(f"SELECT count(*) FROM {name}")
+            assert session._cur.fetchall()[0][0] == 10
+        assert not (tmp_path / "out").exists()
+
+    def test_another_writers_result_is_left_alone(self, numbers, three, tmp_path, monkeypatch):
+        out = tmp_path / "out"
+        _client(df=numbers).parquet(str(out))
+        rename = os.rename
+
+        def racing_rename(src, dst):
+            result = rename(src, dst)
+            if "-old-" in os.path.basename(dst):  # our old folder was just set aside
+                os.makedirs(out)
+                (out / "_SUCCESS").write_text(data="the other writer")
+            return result
+
+        monkeypatch.setattr(target=readwriter.os, name="rename", value=racing_rename)
+        with pytest.raises(FileExistsError, match="previous data is at .*sqlframe-hardcharger-old-"):
+            _client(df=three).mode("overwrite").parquet(str(out))
+
+        assert (out / "_SUCCESS").read_text() == "the other writer"
+        (old,) = [name for name in os.listdir(tmp_path) if "-old-" in name]
+        assert _rows(folder=tmp_path / old) == 10
+
+    def test_a_failed_restore_says_where_the_old_data_is(self, numbers, three, tmp_path, monkeypatch):
+        out = tmp_path / "out"
+        _client(df=numbers).parquet(str(out))
+        rename = os.rename
+
+        def failing_rename(src, dst):
+            if "-old-" in os.path.basename(src) or (
+                ".sqlframe-hardcharger-" in os.path.basename(src) and "-old-" not in os.path.basename(src)
+            ):
+                raise OSError(5, "Input/output error (injected)")
+            return rename(src, dst)
+
+        monkeypatch.setattr(target=readwriter.os, name="rename", value=failing_rename)
+        with pytest.raises(OSError, match="it is at .*sqlframe-hardcharger-old-"):
+            _client(df=three).mode("overwrite").parquet(str(out))
+
+    def test_a_stale_staging_folder_does_not_block_overwrite(self, numbers, three, tmp_path):
+        out = tmp_path / "out"
+        _client(df=numbers).parquet(str(out))
+        (out / ".sqlframe-hardcharger-staging-0123456789ab").mkdir()
+
+        _client(df=three).mode("overwrite").parquet(str(out))
+
+        assert _rows(folder=out) == 3
+
+    def test_ignore_and_append_through_a_symlinked_folder(self, numbers, three, tmp_path):
+        real = tmp_path / "real"
+        _client(df=numbers).parquet(str(real))
+        link = tmp_path / "link"
+        link.symlink_to(real)
+
+        _client(df=three).mode("ignore").parquet(str(link))
+        assert _rows(folder=real) == 10
+        _client(df=three).mode("append").parquet(str(link))
+        assert link.is_symlink() and _rows(folder=real) == 13
+
+    @pytest.mark.parametrize("form", ["file:{p}", "file://{p}", "file://localhost{p}"])
+    def test_file_urls_are_local_paths(self, three, tmp_path, form):
+        target = tmp_path / "my dir" / "out"
+        target.parent.mkdir()
+        _client(df=three).parquet(form.format(p=str(target).replace(" ", "%20")))
+        assert _rows(folder=target) == 3
+
+    def test_a_file_url_for_another_host_is_refused(self, three):
+        with pytest.raises(ValueError, match="names host 'otherhost'"):
+            _client(df=three).parquet("file://otherhost/tmp/out")
+
+    def test_a_relative_path_with_a_colon_is_a_path(self, three, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        _client(df=three).parquet("run:1/out")
+        assert _rows(folder=tmp_path / "run:1" / "out") == 3
+
+    def test_save_as_table_keeps_a_rowid_column(self, session, tmp_path):
+        name = f"sat_{uuid.uuid4().hex[:8]}"
+        df = session.createDataFrame(data=[(9 - n, f"x{n}") for n in range(10)], schema=["rowid", "s"])
+
+        df.write.format("parquet").option("path", str(tmp_path / "out")).option("clientSideWrite", True).saveAsTable(
+            name
+        )
+
+        assert [field.name.lower() for field in session.table(name).schema.fields] == ["rowid", "s"]
+        assert pa_parquet.read_table(source=str(tmp_path / "out")).column_names == ["rowid", "s"]
+
+
+def test_server_side_partition_by(session, tmp_path):
+    df = session.createDataFrame(data=[(n, n % 2) for n in range(6)], schema=["n", "half"])
+    out = tmp_path / "parts"
+
+    df.write.mode("overwrite").parquet(str(out), partitionBy="half")
+
+    assert sorted(os.listdir(out)) == ["half=0", "half=1"]
+    assert pa_parquet.read_table(source=str(out)).num_rows == 6

@@ -614,3 +614,29 @@ class TestReaderSchemaNames:
         f.write_text(data='{"a": 1}\n')
         with pytest.raises(ValueError, match="no fields"):
             session.read.schema(StructType()).json(str(f))
+
+
+class TestSizeOfMapsAndArrays:
+    def test_size_is_signed_and_works_on_maps_and_empty_arrays(self, session, tmp_path):
+        f = tmp_path / "s.jsonl"
+        f.write_text(data='{"id": 1, "a": [1, 2, 3], "m": {"k": 1}}\n{"id": 2, "a": [], "m": {}}\n')
+        df = session.read.schema("id BIGINT, a ARRAY<BIGINT>, m MAP<STRING, BIGINT>").json(str(f))
+
+        sized = df.select(
+            "id",
+            (F.size("a") - 1).alias("last_index"),
+            (F.size("a") - F.size("m")).alias("difference"),
+            F.size("m").alias("entries"),
+        ).orderBy("id")
+
+        assert [tuple(row) for row in sized.collect()] == [(1, 2, 2, 1), (2, -1, 0, 0)]
+        assert {field.name: field.dataType.simpleString() for field in sized.schema.fields}["entries"] == "bigint"
+
+
+def test_only_empty_objects_give_a_frame_with_no_columns(session, tmp_path):
+    f = tmp_path / "empty.jsonl"
+    f.write_text(data='{"a": {}}\n{"a": {}, "b": {}}\n')
+
+    df = session.read.json(str(f))  # Spark drops every field: no columns, and no error
+
+    assert [column for column in df.columns if column] == []

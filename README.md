@@ -239,13 +239,16 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
 - **Objects keyed by ids become MAPs.** An object whose keys are data rather than field names
   (ids or dates as keys, a different set in every document, as in many MongoDB exports) is
   inferred as `map<string, ...>` by DuckDB's own rule for `read_json`: more than
-  `mapInferenceThreshold` (default 200) distinct keys under it, each appearing on average in fewer
-  than 10% of the objects seen there. Spark would make one struct field per key ever seen, which
-  grows with every document and makes inference quadratic. Objects whose keys recur stay structs,
-  however wide or sparsely filled, and one empty object changes nothing.
+  `mapInferenceThreshold` (default 200) distinct keys under it, and either the values all have one
+  type (any number of documents, one included) or each key appears on average in fewer than 10%
+  of the (non-empty) objects seen there. Spark would make one struct field per key ever seen,
+  which grows with every document and makes inference quadratic. A wide record whose fields recur
+  with different types stays a struct, and empty objects change nothing. To pin a column's type in
+  a pipeline, pass a schema.
   `.option("mapInferenceThreshold", None)` turns MAPs off, and then the schema is Spark's (checked
   against PySpark 4.3 on a differential fuzz, empty strings and `{}` included: `""` infers as a
-  null, a field that is only ever `{}` is dropped). Take a MAP apart with `F.size()`,
+  null, a field that is only ever `{}` is dropped), except that an object whose keys differ only
+  in case (`a` and `A`) stays JSON text, since a DuckDB struct can't hold both. Take a MAP apart with `F.size()`,
   `F.map_keys()`, `F.map_values()`, `F.map_entries()` and `F.explode()` of those, or look a key up
   with `df["m"]["key"]` (example below).
 - Another deliberate difference from Spark: a nested subtree with more than `maxNestedFields`
@@ -349,9 +352,10 @@ print(pq.read_table("sales_parquet").num_rows)
 3
 ```
 
-- Client memory stays near 128 MB whatever the result's size: the server keeps the result as a
+- Client memory stays bounded whatever the result's size: the server keeps the result as a
   temporary table and adds up each row's size (as text), and the client fetches row ranges of
-  about 128 MB of that, in order. A single row larger than that comes on its own.
+  about 128 MB of that, in order (lists of numbers take up to a few times more as Arrow than as
+  text). A single row larger than that comes on its own.
 - Everything is checked before anything runs. The files are written to a hidden folder and moved
   into place at the end: an overwrite sets the old folder aside and puts it back if anything
   fails, Ctrl-C included; an append moves all of its files in or none.
@@ -369,7 +373,8 @@ print(pq.read_table("sales_parquet").num_rows)
   `df.write.format("parquet").option("path", p).saveAsTable(t)` saves table `t` on the server
   and writes the data to `p`, on the client with `clientSideWrite`, else on the server. The file
   write is checked before the table changes, the DataFrame is evaluated once (table and files
-  hold the same rows), and `mode("ignore")` with an existing table writes nothing. (SQLFrame used
+  hold the same rows), the files are written before the table changes and moved into place after
+  it, and `mode("ignore")` with an existing table writes nothing. (SQLFrame used
   to ignore the format and path there and write no files.)
 
 ## 🔭 OpenTelemetry

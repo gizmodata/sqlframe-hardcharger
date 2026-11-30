@@ -46,7 +46,8 @@ class TestInferValueType:
         assert (inferred[:2] if isinstance(inferred, tuple) else inferred) == expected
 
     def test_struct_counts_its_keys(self):
-        assert infer_value_type(value={"a": 1, "b": "x"})[2] == (1, {"a": 1, "b": 1}, 2)
+        assert infer_value_type(value={"a": 1, "b": "x"})[2] == (1, 2)
+        assert infer_value_type(value={})[2] == (0, 0)
 
     def test_empty_string_is_null_like_spark(self):
         assert infer_value_type(value="") is None
@@ -163,6 +164,11 @@ class TestJsonSchemaInferrer:
             JsonSchemaInferrer(max_nested_fields=0)
 
 
+def mixed_record(width=300):
+    """A wide record: fixed field names, values of several types (DuckDB keeps such a struct)."""
+    return {f"field_{i:03d}": (i if i % 3 == 0 else f"s{i}" if i % 3 == 1 else {"x": i}) for i in range(width)}
+
+
 def id_keyed_document(form_id, keys=90):
     """A document like IQVIA's patient forms: an object keyed by ids unique to the document."""
     return {
@@ -201,14 +207,19 @@ class TestMapInference:
         assert inferrer.structure()["details"] == "JSON"  # 1,801 fields: the nesting budget still applies
 
     def test_wide_object_with_stable_keys_stays_a_struct(self):
-        wide = {f"field_{i}": i for i in range(300)}
-        inferrer = infer(*({"id": n, "wide": wide} for n in range(5)))
+        inferrer = infer(*({"id": n, "wide": mixed_record()} for n in range(5)))
         assert inferrer.map_fields() == []
         assert len(inferrer.structure()["wide"]) == 300
 
+    def test_wide_object_whose_values_share_one_type_is_a_map_as_in_duckdb(self):
+        # DuckDB's second path: over 200 keys whose values all have one type, any number of objects.
+        inferrer = infer(*({"id": n, "wide": {f"field_{i}": i for i in range(300)}} for n in range(5)))
+        assert inferrer.structure()["wide"] == "MAP(VARCHAR, BIGINT)"
+
     def test_wide_object_with_optional_keys_stays_a_struct(self):
         # 250 known keys, each document has a different 200 of them: the union never doubles.
-        inferrer = infer(*({"o": {f"k{i}": 1 for i in range(n, n + 200)}} for n in range(0, 50, 10)))
+        record = mixed_record(width=250)
+        inferrer = infer(*({"o": {k: record[k] for k in list(record)[n : n + 200]}} for n in range(0, 50, 10)))
         assert inferrer.map_fields() == []
         assert len(inferrer.structure()["o"]) == 240
 
@@ -249,15 +260,26 @@ class TestMapInference:
             {"m": "JSON", "n": ("map", "BIGINT")},
         )
 
-    def test_id_keys_need_evidence_before_folding(self):
-        # Keys in 1 of 5 objects (20%) are still above DuckDB's 10% appearance threshold.
-        assert infer(*(id_keyed_document(form_id=f"f{n}") for n in range(5))).map_fields() == []
-        assert infer(*(id_keyed_document(form_id=f"f{n}") for n in range(11))).map_fields() == ["details.attribute"]
+    def test_id_keyed_objects_fold_from_the_first_documents_as_in_duckdb(self):
+        # Values of one type: a MAP once over 200 keys, whatever the number of documents, so a
+        # small sample gives the same column type as the full load.
+        for documents in (3, 5, 11, 50):
+            inferrer = infer(*(id_keyed_document(form_id=f"f{n}") for n in range(documents)))
+            assert inferrer.map_fields() == ["details.attribute"], documents
+        one = infer(id_keyed_document(form_id="f0", keys=250))
+        assert one.map_fields() == ["details.attribute"]
 
-    @pytest.mark.parametrize("odd_one", [{}, {"field_7": 1}], ids=["empty", "sparse"])
+    def test_mixed_value_types_fold_only_when_keys_are_rare(self):
+        # Ids as keys with values of differing types: DuckDB's appearance rule (under 10%).
+        def doc(n):
+            return {"m": {f"id{n}_{i}": (i if i % 2 else f"s{i}") for i in range(40)}}
+
+        assert infer(*(doc(n) for n in range(8))).map_fields() == []
+        assert infer(*(doc(n) for n in range(11))).map_fields() == ["m"]
+
+    @pytest.mark.parametrize("odd_one", [{}, {"field_007": "s7"}], ids=["empty", "sparse"])
     def test_one_odd_object_never_folds_a_wide_struct(self, odd_one):
-        wide = {f"field_{i}": i for i in range(300)}
-        docs = [{"id": n, "wide": wide} for n in range(50)]
+        docs = [{"id": n, "wide": mixed_record()} for n in range(50)]
         for ordered in (docs + [{"id": 99, "wide": odd_one}], [{"id": 99, "wide": odd_one}] + docs):
             inferrer = infer(*ordered)
             assert inferrer.map_fields() == []
@@ -267,8 +289,28 @@ class TestMapInference:
         import random
 
         rng = random.Random(7)
-        docs = [{"o": {f"k{i}": 1 for i in rng.sample(range(450), 200)}} for _ in range(60)]
+        record = mixed_record(width=450)
+        docs = [{"o": {k: record[k] for k in rng.sample(sorted(record), 200)}} for _ in range(60)]
         assert infer(*docs).map_fields() == []
+
+    def test_identical_documents_are_all_counted(self):
+        # A run of identical objects must count as that many objects, not one.
+        inferrer = infer(*({"wide": mixed_record()} for _ in range(1000)))
+        assert inferrer.inferred[1]["wide"][2][0] == 1000
+        then_empty = infer(*([{"wide": mixed_record()}] * 1000 + [{"wide": {}}] * 11))
+        assert then_empty.map_fields() == []
+        assert len(then_empty.structure()["wide"]) == 300
+
+    def test_schema_does_not_depend_on_the_order_of_many_identical_documents(self):
+        import random
+
+        rng = random.Random(5)
+        docs = [{"wide": mixed_record()}] * 200 + [{"wide": {}}] * 40
+        expected = infer(*docs).structure()
+        assert len(expected["wide"]) == 300
+        for _ in range(5):
+            rng.shuffle(docs)
+            assert infer(*docs).structure() == expected
 
     def test_schema_does_not_depend_on_document_order(self):
         import random
@@ -293,8 +335,9 @@ class TestToDuckDBType:
         assert to_duckdb_type(("array", ("map", "BIGINT"))) == "MAP(VARCHAR, BIGINT)[]"
         assert (
             to_duckdb_type(("struct", {"b": "VARCHAR", 'we"ird name': ("array", None), "a": ("struct", {})}))
-            == 'STRUCT("a" JSON, "b" VARCHAR, "we""ird name" VARCHAR[])'
+            == 'STRUCT("b" VARCHAR, "we""ird name" VARCHAR[])'
         )
+        assert to_duckdb_type(("struct", {"a": ("struct", {})})) == "JSON"
 
 
 class TestEmptyValuesLikeSpark:
@@ -308,3 +351,11 @@ class TestEmptyValuesLikeSpark:
     def test_fields_only_ever_empty_objects_are_dropped(self):
         inferrer = infer({"id": 1, "meta": {}, "a": {"b": {}, "c": 1}, "arr": [{}]}, {"id": 2, "meta": {}})
         assert inferrer.structure() == {"a": {"c": "BIGINT"}, "id": "BIGINT"}
+
+
+class TestKeysDuckDBCannotHold:
+    def test_an_empty_key_is_dropped_like_spark(self):
+        assert infer({"o": {"": 1, "a": 2}}).structure() == {"o": {"a": "BIGINT"}}
+
+    def test_keys_differing_only_in_case_keep_that_object_as_json(self):
+        assert infer({"o": {"a": 1, "A": 2}, "n": 1}).structure() == {"n": "BIGINT", "o": "JSON"}
