@@ -1005,6 +1005,9 @@ def _stage_client_side_write(cur: t.Any, table: str, plan: _ClientWritePlan) -> 
                                 writer.close()
                                 writer = None
                     del page
+                    # Keep the staging folder's time current: an overwrite treats one untouched
+                    # for an hour as a dead process's leftover.
+                    os.utime(staging)
                 if files == 0:
                     if schema is None:
                         cur.execute(f"SELECT {select_list} FROM {table} LIMIT 0")

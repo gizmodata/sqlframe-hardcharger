@@ -244,8 +244,9 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   type and the keys appear in fewer than half of the objects (or the object was seen once). Spark
   would make one struct field per key ever seen, which grows with every document and makes
   inference quadratic. A wide record, whose keys are in nearly every object, stays a struct as in
-  Spark (DuckDB would make one whose fields share a type a MAP); empty objects and the order of
-  the documents change nothing; the top level always gives one column per key. To pin a column's
+  Spark (DuckDB would make one whose fields share a type a MAP); empty objects change nothing,
+  and the top level always gives one column per key. The under-10% part is decided as documents
+  are read, so an unusual order (many sparse objects first) can still give a MAP. To pin a column's
   type in a pipeline, pass a schema.
   `.option("mapInferenceThreshold", None)` turns MAPs off, and then the schema is Spark's (checked
   against PySpark 4.3 on a differential fuzz, empty strings and `{}` included: `""` infers as a

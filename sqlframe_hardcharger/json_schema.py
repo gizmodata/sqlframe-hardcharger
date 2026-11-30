@@ -196,7 +196,7 @@ def _should_fold(fields: t.Dict[str, InferredType], objects: int, total: int, ma
 def finalize_maps(inferred: InferredType, map_threshold: t.Optional[int]) -> InferredType:
     """The finished schema with DuckDB's second MAP path applied, below the top level: a struct
     with more than ``map_threshold`` keys whose values all agree (:func:`_value_types_agree`)
-    becomes a MAP if it was seen once, or if its keys appear in fewer than
+    becomes a MAP if it was seen once, or if its keys appear in at most
     RECORD_APPEARANCE_THRESHOLD of the objects on average. A wide record (its keys in nearly
     every object) stays a struct, as in Spark. Works on a copy: ``inferred`` is unchanged."""
     import copy
@@ -212,7 +212,7 @@ def finalize_maps(inferred: InferredType, map_threshold: t.Optional[int]) -> Inf
         fields = {name: _walk(child, top=False) for name, child in node[1].items()}
         if not top and len(fields) > map_threshold and _value_types_agree(fields=fields.values()):
             objects, total = _struct_stats(node=node)
-            if objects <= 1 or total < RECORD_APPEARANCE_THRESHOLD * len(fields) * objects:
+            if objects <= 1 or total <= RECORD_APPEARANCE_THRESHOLD * len(fields) * objects:
                 return _fold_to_map(value_type=None, fields=fields.values(), map_threshold=map_threshold)
         return ("struct", fields) + tuple(node[2:])
 

@@ -286,6 +286,9 @@ class TestMapInference:
             assert inferrer.map_fields() == ["details.attribute"], documents
         one = infer(id_keyed_document(form_id="f0", keys=250))
         assert one.map_fields() == ["details.attribute"]
+        # Two documents: each key in exactly half of the objects, still ids (300 keys over the 200).
+        two = infer(*(id_keyed_document(form_id=f"f{n}", keys=150) for n in range(2)))
+        assert two.map_fields() == ["details.attribute"]
 
     @pytest.mark.parametrize(
         "value",

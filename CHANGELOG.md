@@ -52,8 +52,10 @@ All notable changes to this project are documented in this file. The format is b
   the keys appear in fewer than half of the objects, or the object was seen once. So id-keyed data
   is a MAP as soon as more than 200 keys have been seen, while a wide record, whose keys are in
   nearly every object, stays a struct as in Spark even when all its fields share one type (DuckDB
-  would make that a MAP). Every object is counted, so neither the order of the documents nor empty
-  objects change the result, and the top level always gives one column per key. `.option("mapInferenceThreshold", None)` gives Spark's
+  would make that a MAP). Every object is counted, so empty objects change nothing and a few sparse
+  records don't fold a wide one; the under-10% part is decided as the documents are read, so an
+  unusual order (many sparse objects before the full ones) can still give a MAP. The top level
+  always gives one column per key. `.option("mapInferenceThreshold", None)` gives Spark's
   struct-per-key schema back. With the option off, the inferred schema equals PySpark 4.3's on a
   differential fuzz of 400 files (800 comparisons), empty strings and empty objects included,
   except where nested keys differ only in case (`a` and `A`): a DuckDB struct can't hold both, so
