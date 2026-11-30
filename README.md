@@ -12,7 +12,7 @@
   <a href="https://pypi.org/project/sqlframe-hardcharger/"><img src="https://img.shields.io/pypi/v/sqlframe-hardcharger?logo=pypi" alt="PyPI version"></a>
   <a href="https://pypi.org/project/sqlframe-hardcharger/"><img src="https://img.shields.io/badge/Python-3.11–3.14-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11–3.14"></a>
   <a href="https://pypi.org/project/sqlframe-hardcharger/"><img src="https://img.shields.io/pepy/dt/sqlframe-hardcharger.svg" alt="PyPI downloads"></a>
-  <a href="https://github.com/eakmanrq/sqlframe"><img src="https://img.shields.io/badge/SQLFrame-4.9-31a8db.svg" alt="SQLFrame 4.9"></a>
+  <a href="https://github.com/eakmanrq/sqlframe"><img src="https://img.shields.io/badge/SQLFrame-4.11-31a8db.svg" alt="SQLFrame 4.11"></a>
   <a href="https://github.com/gizmodata/hardcharger-adbc"><img src="https://img.shields.io/badge/driver-Hardcharger%20ADBC-f15a24.svg" alt="adbc-driver-hardcharger"></a>
   <a href="https://github.com/gizmodata/chargewire"><img src="https://img.shields.io/badge/protocol-Chargewire-31a8db.svg" alt="Chargewire protocol"></a>
   <a href="https://github.com/gizmodata/hardcharger"><img src="https://img.shields.io/badge/server-Hardcharger-f15a24.svg" alt="Hardcharger"></a>
@@ -51,7 +51,7 @@ pip install sqlframe-hardcharger
 ```
 
 Python 3.11 or later. It installs SQLFrame, pyarrow and the driver,
-`adbc-driver-hardcharger` 2.7.0 or newer, from PyPI.
+`adbc-driver-hardcharger` 2.7.2 or newer, from PyPI.
 
 ## 🚀 Quick start
 

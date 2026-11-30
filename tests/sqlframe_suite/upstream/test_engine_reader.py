@@ -1,4 +1,4 @@
-# Vendored from eakmanrq/sqlframe v4.9.0 (34f250a) tests/integration/engines/test_engine_reader.py by
+# Vendored from eakmanrq/sqlframe v4.11.1 (13a515e) tests/integration/engines/test_engine_reader.py by
 # scripts/vendor_sqlframe_suite.py: mechanical rewrites only (see that script). Don't edit;
 # re-run the script. Upstream license: MIT.
 from __future__ import annotations

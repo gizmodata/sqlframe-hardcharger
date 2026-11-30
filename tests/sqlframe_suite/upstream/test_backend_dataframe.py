@@ -1,4 +1,4 @@
-# Vendored from eakmanrq/sqlframe v4.9.0 (34f250a) tests/integration/engines/duck/test_duckdb_dataframe.py by
+# Vendored from eakmanrq/sqlframe v4.11.1 (13a515e) tests/integration/engines/duck/test_duckdb_dataframe.py by
 # scripts/vendor_sqlframe_suite.py: mechanical rewrites only (see that script). Don't edit;
 # re-run the script. Upstream license: MIT.
 import datetime
@@ -347,6 +347,46 @@ def test_duplicate_cte(hardcharger_session: DuckDBSession):
     ]
 
 
+# https://github.com/eakmanrq/sqlframe/issues/711
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("join_on_expression", [False, True])
+def test_select_columns_from_joined_aggregations(
+    hardcharger_session: DuckDBSession, reverse: bool, join_on_expression: bool
+):
+    df = hardcharger_session.createDataFrame(
+        [("US", 18.0), ("US", 15.0), ("Japan", 24.0)], ["Origin", "MPG"]
+    )
+    averages = df.groupBy("Origin").agg(F.avg("MPG").alias("Avg MPG"))
+    counts = df.groupBy("Origin").agg(F.count("*").alias("Count"))
+    left, right = (counts, averages) if reverse else (averages, counts)
+    on = left["Origin"] == right["Origin"] if join_on_expression else "Origin"
+
+    result = (
+        left.join(right, on=on, how="inner")
+        .select(counts["Origin"], counts["Count"], averages["Avg MPG"])
+        .orderBy("Origin")
+    )
+
+    assert result.columns == ["Origin", "Count", "Avg MPG"]
+    assert result.collect() == [
+        types.Row(Origin="Japan", Count=1, **{"Avg MPG": 24.0}),
+        types.Row(Origin="US", Count=2, **{"Avg MPG": 16.5}),
+    ]
+
+
+@pytest.mark.parametrize("projection", ["*", "source.*"])
+def test_select_left_column_after_join_with_wildcard_projection(
+    hardcharger_session: DuckDBSession, projection: str
+):
+    hardcharger_session._conn.execute("CREATE TABLE wildcard_source AS SELECT 1 AS id, 10 AS value")
+    left = hardcharger_session.sql(f"SELECT {projection} FROM wildcard_source AS source", qualify=False)
+    right = left.select("id", (F.col("value") + 100).alias("value"))
+
+    result = left.join(right, left["id"] == right["id"]).select(left["value"])
+
+    assert result.collect() == [types.Row(value=10)]
+
+
 # https://github.com/eakmanrq/sqlframe/issues/512
 def test_select_star_join_with_external_tables(hardcharger_session: DuckDBSession):
     con = hardcharger_session._conn
@@ -396,3 +436,15 @@ def test_dict_rows_missing_columns(hardcharger_session: DuckDBSession):
     assert result[0]["name"] == "xxx"
     assert result[1]["_id"] is None
     assert result[1]["name"] == "yyy"
+
+
+def test_schema_lookup_leaves_no_temp_view(hardcharger_employee: DuckDBDataFrame):
+    session = hardcharger_employee.session
+
+    def temp_view_count() -> int:
+        return session._collect("SELECT COUNT(*) FROM duckdb_views() WHERE temporary")[0][0]
+
+    before = temp_view_count()
+    for _ in range(3):
+        assert hardcharger_employee.schema is not None
+    assert temp_view_count() == before

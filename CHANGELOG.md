@@ -24,6 +24,14 @@ All notable changes to this project are documented in this file. The format is b
 - `F.size()` of a MAP failed with a Binder Error (`array_length(MAP(...))`); it now writes
   `CARDINALITY`, which counts the entries of a map and the elements of an array.
 
+### Changed
+
+- Requires SQLFrame 4.11.1 or newer (was 4.9.0), sqlglot 30.35.0 (was 30.22.0),
+  `adbc-driver-hardcharger` 2.7.2 (was 2.7.0; CI builds the driver from its v2.7.2 release commit),
+  pyarrow 26.0.1 and, for the `pandas` extra, pandas 3.1.1. SQLFrame 4.11.0 and 4.11.1 came out on
+  2026-11-30 and allow sqlglot up to 30.35, so a fresh install got versions no release had been
+  tested with. SQLFrame's engine suite is vendored again, from v4.11.1.
+
 ### Added
 
 - `spark.read.schema(schema)`, as in Spark: `spark.read.schema(schema).json(path)`. A `schema=`

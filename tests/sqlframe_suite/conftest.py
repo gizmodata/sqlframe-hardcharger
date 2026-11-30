@@ -77,7 +77,7 @@ KNOWN_FAILURES: t.Dict[str, t.Tuple[str, t.Type[BaseException]]] = {
         adbc_driver_manager.ProgrammingError,
     ),
     "test_first_value": (
-        "sqlframe (4.5.0 through 4.9.0) with pandas 3: a str column's missing values become NaN floats in "
+        "sqlframe (4.5.0 through 4.11.1) with pandas 3: a str column's missing values become NaN floats in "
         "createDataFrame()'s VALUES list; fails the same way on in-process DuckDB 1.5",
         adbc_driver_manager.ProgrammingError,
     ),
@@ -119,7 +119,7 @@ PLATFORM_DEPENDENT: t.Dict[str, t.Tuple[str, t.Type[BaseException]]] = {
 }
 
 
-# Upstream tests whose vendored (v4.9.0) expectation a later SQLFrame release changed on purpose:
+# Upstream tests whose vendored (v4.11.1) expectation a later SQLFrame release changed on purpose:
 # from that release on, the installed sqlframe behaves like its own suite at that release, and the
 # test must fail the way described (strict, so it can't pass by accident). Entries are
 # {name: ((major, minor), reason, exception)}; re-vendoring the suite at a newer release removes
