@@ -34,6 +34,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- **Parquet written on the client:** `df.write.option("clientSideWrite", True).parquet(path)`
+  streams the result from the server and writes it to the client's file system, laid out as Spark
+  lays it out (a folder of `part-*.snappy.parquet` files and `_SUCCESS`). The server keeps the
+  result as a temporary table and the client fetches it about 128 MB at a time, in order, so
+  client memory stays bounded (the server's own result batches are counted in rows, 122,880 by
+  default, which for 100 KB rows is gigabytes). A failed write leaves an existing `path` as it was. Modes `error`, `ignore`,
+  `overwrite` (refusing a folder that holds other files) and `append`; options `compression` and
+  `maxRecordsPerFile`. Without the option, the server writes the file as before.
+- `saveAsTable()` with a path, as Spark has it: `df.write.format("parquet").option("path", p)
+  .saveAsTable(t)` now saves the table and writes the files to `p` (on the client with
+  `clientSideWrite`). SQLFrame silently ignored the format and path there, so the files that line
+  promised were never written.
 - `spark.read.schema(schema)`, as in Spark: `spark.read.schema(schema).json(path)`. A `schema=`
   given to `json()`, `csv()` or `load()` still takes precedence.
 - `StructType.fromJson()` (and `StructField`, `ArrayType`, `MapType`), Spark's reader for schemas

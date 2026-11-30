@@ -83,6 +83,10 @@ class HardchargerAdbcCursor:
     def fetch_arrow_table(self) -> t.Any:
         return self._open_inner().fetch_arrow_table()
 
+    def fetch_record_batch(self) -> t.Any:
+        """The result as a ``pyarrow.RecordBatchReader``, read from the server batch by batch."""
+        return self._open_inner().fetch_record_batch()
+
     @property
     def description(self) -> t.Any:
         return None if self._closed else self._inner.description

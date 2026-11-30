@@ -317,6 +317,51 @@ root
 ```
 
 
+## 💾 Writing Parquet on your machine
+
+`df.write.parquet(path)` has the **server** write the file, on the server's file system, as
+DuckDB's `COPY ... TO`. With `.option("clientSideWrite", True)` the client streams the result down
+and writes it to **your** file system instead, laid out as Spark lays it out: a folder of
+`part-00000-<id>-c000.snappy.parquet` files and an empty `_SUCCESS`.
+
+```python
+import pyarrow.parquet as pq
+
+from sqlframe_hardcharger import HardchargerSession
+
+spark = (
+    HardchargerSession.builder.config("hardcharger.uri", "hardcharger://localhost")
+    .config("hardcharger.username", "hardcharger")
+    .config("hardcharger.password", "change-me")
+    .getOrCreate()
+)
+
+sales = spark.createDataFrame(
+    data=[("east", 120.0), ("west", 200.0), ("east", 80.0)], schema=["region", "amount"]
+)
+sales.write.option("clientSideWrite", True).mode("overwrite").parquet("sales_parquet")
+print(pq.read_table("sales_parquet").num_rows)
+```
+
+```text
+3
+```
+
+- Client memory stays bounded whatever the result's size: the server keeps the result as a
+  temporary table, and the client fetches it about 128 MB at a time, in order.
+- The files are written to a hidden folder next to `path` and moved into place only when
+  complete: a failed write leaves an existing `path` as it was.
+- Modes as in Spark: `error` (the default), `ignore`, `overwrite` and `append` (more part files in
+  the folder). `overwrite` refuses a folder holding files a Parquet write didn't make.
+- Options: `compression` (`snappy` by default, `zstd`, `gzip`, `lz4`, `brotli`, `none`) and
+  `maxRecordsPerFile` (start a new part file after that many rows). Parquet only; `partitionBy`
+  isn't supported client-side, and URLs (`s3://...`) are refused (leave the option off and the
+  server writes them).
+- `saveAsTable()` with a path writes the files too, as Spark does:
+  `df.write.format("parquet").option("path", p).saveAsTable(t)` saves table `t` on the server
+  and writes the data to `p`, on the client with `clientSideWrite`, else on the server.
+  (SQLFrame used to ignore the format and path there and write no files.)
+
 ## 🔭 OpenTelemetry
 
 The driver traces every statement (`Database.Open`, `Statement.ExecuteQuery`,
