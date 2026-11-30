@@ -6,7 +6,7 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
 
 ## Architecture
 
-- **Driver**: `adbc-driver-hardcharger` >= 2.7.0 (gizmodata/hardcharger-adbc; CI builds its release commit):
+- **Driver**: `adbc-driver-hardcharger` >= 2.7.2 (gizmodata/hardcharger-adbc; CI builds its release commit):
   `hardcharger://` URIs (HTTPS, port 31337), Chargewire over HTTP. `connect.py` wraps its DB-API
   connection: `HardchargerConnection(**connect_kwargs)` takes `dbapi.connect()`'s keyword
   arguments; `HardchargerAdbcCursor` proxies an explicit list of cursor methods (add a method
@@ -39,6 +39,18 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
   table; `CREATE TEMP TABLE ... AS SELECT from_json("json", '<structure>').*` expands them. Keep
   `from_json` (lenient); `CAST(json AS STRUCT(...))` errors on a missing key. JSON reads must
   stream, never accumulate documents.
+- JSON inference must stay linear in the number of documents below the top level: an object
+  whose keys are data folds to a MAP. While inferring, only DuckDB's appearance path applies
+  (over `mapInferenceThreshold` keys in under 10% of the non-empty objects; `_should_fold`), which
+  bounds the running schema; the agreeing-values path is decided once on the whole input
+  (`finalize_maps`, never the top level, and only for keys in under half of the objects, so wide
+  records stay structs as in Spark). Merges update the running schema in place; every object is
+  counted (no shortcut for equal structs).
+  One sparse or `{}` object must never fold a struct, and document order must not matter. With
+  the threshold off the schema must equal PySpark's (`""` is a null, `{}`-only fields drop).
+- `clientSideWrite` must never delete what it didn't make: overwrite replaces only folders of
+  regular Parquet part files, swaps via set-aside-and-restore, and every check runs before any
+  work. `saveAsTable(path=...)` checks the file write first and evaluates the DataFrame once.
 - In `session.sql()` strings, quote identifiers with backticks (the input dialect is Spark).
 
 ## Tests
@@ -55,8 +67,8 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
   the suite at the floor. `KNOWN_FAILURES` in that
   conftest are strict xfails with the exception they must raise; each needs a reason outside
   this package.
-- On macOS, run the live tests in a Linux container from the server image (the binary is
-  Linux-only), with the driver library built for Linux.
+- On macOS the live tests also run against the macOS `hardcharger-server` binary (the installer
+  puts it in `~/.hardcharger/bin`); CI runs them on Linux.
 - `scripts/run_readme_examples.py` runs every ```python block of the README against a server on
   port 31337 (user `hardcharger`, password `change-me`, CA trusted via `SSL_CERT_FILE`).
 

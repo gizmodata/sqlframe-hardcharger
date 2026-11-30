@@ -253,3 +253,16 @@ class TestIterJsonDocumentBatches:
         # v1.6.0 peaked at ~39 MB of Python strings plus ~38 MB of Arrow here.
         assert python_peak < 8 * target_batch_chars
         assert arrow_peak < 8 * target_batch_chars
+
+
+def test_size_writes_cardinality_for_arrays_and_maps():
+    """Spark's size() takes a map too; DuckDB's ARRAY_LENGTH refuses one, CARDINALITY takes both."""
+    import sqlglot
+    from sqlglot.dialects.duckdb import DuckDB
+
+    from sqlframe_hardcharger.dialect import for_hardcharger
+
+    dialect = for_hardcharger(DuckDB())
+    assert dialect.generate(sqlglot.parse_one("SELECT size(m), array_size(l)", read="spark")) == (
+        "SELECT CAST(CARDINALITY(m) AS BIGINT), CAST(CARDINALITY(l) AS BIGINT)"
+    )

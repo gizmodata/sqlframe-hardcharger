@@ -12,7 +12,7 @@
   <a href="https://pypi.org/project/sqlframe-hardcharger/"><img src="https://img.shields.io/pypi/v/sqlframe-hardcharger?logo=pypi" alt="PyPI version"></a>
   <a href="https://pypi.org/project/sqlframe-hardcharger/"><img src="https://img.shields.io/badge/Python-3.11–3.14-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11–3.14"></a>
   <a href="https://pypi.org/project/sqlframe-hardcharger/"><img src="https://img.shields.io/pepy/dt/sqlframe-hardcharger.svg" alt="PyPI downloads"></a>
-  <a href="https://github.com/eakmanrq/sqlframe"><img src="https://img.shields.io/badge/SQLFrame-4.9-31a8db.svg" alt="SQLFrame 4.9"></a>
+  <a href="https://github.com/eakmanrq/sqlframe"><img src="https://img.shields.io/badge/SQLFrame-4.11-31a8db.svg" alt="SQLFrame 4.11"></a>
   <a href="https://github.com/gizmodata/hardcharger-adbc"><img src="https://img.shields.io/badge/driver-Hardcharger%20ADBC-f15a24.svg" alt="adbc-driver-hardcharger"></a>
   <a href="https://github.com/gizmodata/chargewire"><img src="https://img.shields.io/badge/protocol-Chargewire-31a8db.svg" alt="Chargewire protocol"></a>
   <a href="https://github.com/gizmodata/hardcharger"><img src="https://img.shields.io/badge/server-Hardcharger-f15a24.svg" alt="Hardcharger"></a>
@@ -51,7 +51,7 @@ pip install sqlframe-hardcharger
 ```
 
 Python 3.11 or later. It installs SQLFrame, pyarrow and the driver,
-`adbc-driver-hardcharger` 2.7.0 or newer, from PyPI.
+`adbc-driver-hardcharger` 2.7.2 or newer, from PyPI.
 
 ## 🚀 Quick start
 
@@ -236,12 +236,33 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   structs, arrays as arrays, fields sorted by name, and a field seen with conflicting types
   falling back to `string` (its JSON text). Inference streams the files, one record at a time,
   while they upload.
-- One deliberate difference from Spark: a nested subtree with more than `maxNestedFields`
+- **Objects keyed by ids become MAPs.** An object whose keys are data rather than field names
+  (ids or dates as keys, a different set in every document, as in many MongoDB exports) is
+  inferred as `map<string, ...>`, by DuckDB's rule for `read_json`: more than
+  `mapInferenceThreshold` (default 200) distinct keys under it, and either each key appears on
+  average in fewer than 10% of the (non-empty) objects seen there, or the values all merge into one
+  type and the keys appear in fewer than half of the objects (or the object was seen once). Spark
+  would make one struct field per key ever seen, which grows with every document and makes
+  inference quadratic. A wide record, whose keys are in nearly every object, stays a struct as in
+  Spark (DuckDB would make one whose fields share a type a MAP); empty objects change nothing,
+  and the top level always gives one column per key. The under-10% part is decided as documents
+  are read, so an unusual order (many sparse objects first) can still give a MAP. To pin a column's
+  type in a pipeline, pass a schema.
+  `.option("mapInferenceThreshold", None)` turns MAPs off, and then the schema is Spark's (checked
+  against PySpark 4.3 on a differential fuzz, empty strings and `{}` included: `""` infers as a
+  null, a field that is only ever `{}` is dropped), except that an object whose keys differ only
+  in case (`a` and `A`) stays JSON text, since a DuckDB struct can't hold both. Take a MAP apart with `F.size()`,
+  `F.map_keys()`, `F.map_values()`, `F.map_entries()` and `F.explode()` of those, or look a key up
+  with `df["m"]["key"]` (example below).
+- Another deliberate difference from Spark: a nested subtree with more than `maxNestedFields`
   fields (default 1000, counted recursively) stays one `JSON` column rather than an enormous
   struct; query it with `get_json_object()`. `.option("maxNestedFields", None)` expands
   everything.
 - `.option("jsonDocument", True)` skips parsing: each document lands as text in a single `JSON`
   column, for data whose shape is too unstable to type.
+- A schema skips inference: `spark.read.schema(schema).json(path)` or `json(path, schema=...)`,
+  with a `StructType` (also from Spark's JSON form: `StructType.fromJson(json.load(f))`, for a
+  schema kept in a file) or a DDL string such as `"id STRING, attribute MAP<STRING, STRING>"`.
 - Also honored: `schema`, `header`, `sep`/`delimiter`, `multiLine`, `samplingRatio`,
   `filename`, `encoding`. Other options are ignored, with a warning; use
   `.option("serverSideRead", True)` to have the server read the path with DuckDB's own
@@ -250,6 +271,114 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   parallel instead.
 - A path the client can't see goes to the server as before (`read_csv(...)` on the server's
   file system), as do `s3://` and other remote URLs.
+
+Data keyed by ids, read into a MAP and taken apart into rows:
+
+```python
+import json
+
+from sqlframe_hardcharger import HardchargerSession
+from sqlframe_hardcharger import functions as F
+
+spark = (
+    HardchargerSession.builder.config("hardcharger.uri", "hardcharger://localhost")
+    .config("hardcharger.username", "hardcharger")
+    .config("hardcharger.password", "change-me")
+    .getOrCreate()
+)
+
+with open("forms.jsonl", "w") as f:
+    for n in range(20):
+        fields = {f"form{n}_field_{i}": {"name": f"field_{i % 4}", "value": str(i * n)} for i in range(40)}
+        f.write(json.dumps({"id": f"form{n}", "fields": fields}) + "\n")
+
+forms = spark.read.json("forms.jsonl")
+forms.printSchema()
+forms.select("id", F.size("fields").alias("fields")).orderBy("id").show(3)
+values = forms.select(F.explode(F.map_values("fields")).alias("v"))
+values.select(values["v"]["name"].alias("name")).groupBy("name").count().orderBy("name").show()
+```
+
+```text
+root
+ |-- fields: map<string, struct<`name`: string, `value`: string>> (nullable = true)
+ |    |-- key: string (nullable = true)
+ |    |-- value: struct<`name`: string, `value`: string> (nullable = true)
+ |    |    |-- name: string (nullable = true)
+ |    |    |-- value: string (nullable = true)
+ |-- id: string (nullable = true)
++--------+--------+
+|   id   | fields |
++--------+--------+
+| form0  |   40   |
+| form1  |   40   |
+| form10 |   40   |
++--------+--------+
++---------+-------+
+|   name  | count |
++---------+-------+
+| field_0 |  200  |
+| field_1 |  200  |
+| field_2 |  200  |
+| field_3 |  200  |
++---------+-------+
+```
+
+
+## 💾 Writing Parquet on your machine
+
+`df.write.parquet(path)` has the **server** write the file, on the server's file system, as
+DuckDB's `COPY ... TO`. With `.option("clientSideWrite", True)` the client streams the result down
+and writes it to **your** file system instead, laid out as Spark lays it out: a folder of
+`part-00000-<id>-c000.snappy.parquet` files and an empty `_SUCCESS`.
+
+```python
+import pyarrow.parquet as pq
+
+from sqlframe_hardcharger import HardchargerSession
+
+spark = (
+    HardchargerSession.builder.config("hardcharger.uri", "hardcharger://localhost")
+    .config("hardcharger.username", "hardcharger")
+    .config("hardcharger.password", "change-me")
+    .getOrCreate()
+)
+
+sales = spark.createDataFrame(
+    data=[("east", 120.0), ("west", 200.0), ("east", 80.0)], schema=["region", "amount"]
+)
+sales.write.option("clientSideWrite", True).mode("overwrite").parquet("sales_parquet")
+print(pq.read_table("sales_parquet").num_rows)
+```
+
+```text
+3
+```
+
+- Client memory stays bounded whatever the result's size: the server keeps the result as a
+  temporary table and adds up each row's size (as text), and the client fetches row ranges of
+  about 128 MB of that, in order (lists of numbers take up to a few times more as Arrow than as
+  text). A single row larger than that comes on its own.
+- Everything is checked before anything runs. The files are written to a hidden folder and moved
+  into place at the end: an overwrite sets the old folder aside and puts it back if anything
+  fails, Ctrl-C included; an append moves all of its files in or none.
+- Modes as in Spark: `error` (the default; also `errorifexists`, `default`), `ignore`,
+  `overwrite` and `append` (more part files in the folder). `overwrite` replaces only a folder of
+  Parquet part files (`.DS_Store`, `_metadata` and the like are fine); it refuses a symbolic link
+  (give the folder it points to), a plain file, a sub-folder or any other file.
+- Options: `compression` (`snappy` by default, `zstd`, `gzip`, `lz4`, `brotli`, `none`) and
+  `maxRecordsPerFile` (start a new part file after that many rows). Parquet only; `partitionBy`
+  isn't supported client-side. `~` is your home folder and `file://...` a local path; other URLs
+  (`s3://...`, `dbfs:/...`) are refused (leave the option off and the server writes them).
+- Columns of types Parquet can't hold (`INTERVAL`, `UNION`) can't be written client-side; cast
+  them first.
+- `saveAsTable()` with a path writes the files too, as Spark does:
+  `df.write.format("parquet").option("path", p).saveAsTable(t)` saves table `t` on the server
+  and writes the data to `p`, on the client with `clientSideWrite`, else on the server. The file
+  write is checked before the table changes, the DataFrame is evaluated once (table and files
+  hold the same rows), the files are written before the table changes and moved into place after
+  it, and `mode("ignore")` with an existing table writes nothing. (SQLFrame used
+  to ignore the format and path there and write no files.)
 
 ## 🔭 OpenTelemetry
 

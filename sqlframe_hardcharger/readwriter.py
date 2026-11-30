@@ -7,6 +7,8 @@ import glob
 import json
 import logging
 import os
+import re
+import shutil
 import time
 import typing as t
 import uuid
@@ -18,9 +20,11 @@ from sqlglot import exp
 from sqlglot.helper import ensure_list
 
 from sqlframe_hardcharger.json_schema import (
+    DEFAULT_MAP_INFERENCE_THRESHOLD,
     DEFAULT_MAX_NESTED_FIELDS,
     JsonSchemaInferrer,
     datatype_to_from_json_structure,
+    spark_type_to_from_json_structure,
     structure_to_sql_literal,
 )
 
@@ -63,6 +67,7 @@ _LOCAL_READ_HANDLED_OPTIONS = {
     "jsonDocument",
     "samplingRatio",
     "maxNestedFields",
+    "mapInferenceThreshold",
     "columns",
     "ingestParts",
 }
@@ -265,6 +270,25 @@ def _read_local_to_arrow(
 class HardchargerDataFrameReader(
     _BaseDataFrameReader["HardchargerSession", "HardchargerDataFrame", "HardchargerTable"]
 ):
+    def schema(self, schema: t.Union[StructType, str]) -> HardchargerDataFrameReader:
+        """Specifies the input schema, as in Spark: ``spark.read.schema(s).json(path)``.
+
+        Parameters
+        ----------
+        schema : :class:`pyspark.sql.types.StructType` or str
+            a :class:`pyspark.sql.types.StructType` object or a DDL-formatted
+            string (For example ``col0 INT, col1 DOUBLE``).
+
+        A ``schema=`` given to ``json()``, ``csv()``, ``load()`` ... takes
+        precedence over this one.
+        """
+        from sqlframe.base.types import StructType as _StructType
+
+        if not isinstance(schema, (_StructType, str)):
+            raise TypeError(f"schema should be StructType or string, got {type(schema).__name__}")
+        self.state_schema = schema
+        return self
+
     def load(
         self,
         path: t.Optional[PathOrPaths] = None,
@@ -318,6 +342,8 @@ class HardchargerDataFrameReader(
         """
         # Merge state_options with provided options, with provided options taking precedence
         merged_options = {**self.state_options, **options}
+        if schema is None:
+            schema = getattr(self, "state_schema", None)
 
         format = format or self.state_format_to_read
         # serverSideRead is our own option, not a DuckDB read_* named
@@ -517,26 +543,36 @@ class HardchargerDataFrameReader(
             )
         add_filename = _truthy(options.get("filename", False))
         structure: t.Dict[str, t.Any] = {}
-        if schema:
+        if schema is not None:
             # A DDL string ("id INT, meta STRUCT<score: DOUBLE>") is parsed as
             # one Spark STRUCT type so nested types (which contain commas and
-            # spaces themselves) survive; a StructType goes through
-            # ensure_column_mapping() as elsewhere.
+            # spaces themselves) survive. A StructType is walked as it is:
+            # flattening it to a type string and parsing that again would lose
+            # every nested field name that isn't a plain identifier ($oid, a-b).
             if isinstance(schema, str):
                 ddl_struct = exp.DataType.build(f"STRUCT<{schema}>", dialect=self.session.input_dialect)
-                column_types = {column_def.this.name: column_def.args["kind"] for column_def in ddl_struct.expressions}
-            else:
-                column_types = {
-                    name: exp.DataType.build(type_str, dialect=self.session.input_dialect)
-                    for name, type_str in ensure_column_mapping(schema).items()
+                structure = {
+                    column_def.this.name: datatype_to_from_json_structure(data_type=column_def.args["kind"])
+                    for column_def in ddl_struct.expressions
                 }
-            structure = {name: datatype_to_from_json_structure(data_type) for name, data_type in column_types.items()}
+            else:
+                structure = spark_type_to_from_json_structure(data_type=schema)
         max_nested_fields_option = options.get("maxNestedFields", DEFAULT_MAX_NESTED_FIELDS)
         sampling_ratio = float(options.get("samplingRatio") or 1.0)
         max_nested_fields = None if max_nested_fields_option in (None, "", "none") else int(max_nested_fields_option)
+        map_threshold_option = options.get("mapInferenceThreshold", DEFAULT_MAP_INFERENCE_THRESHOLD)
+        map_inference_threshold = (
+            None if map_threshold_option in (None, "", "none", -1, "-1") else int(map_threshold_option)
+        )
 
         inferrer = (
-            None if schema else JsonSchemaInferrer(sampling_ratio=sampling_ratio, max_nested_fields=max_nested_fields)
+            None
+            if schema is not None
+            else JsonSchemaInferrer(
+                sampling_ratio=sampling_ratio,
+                max_nested_fields=max_nested_fields,
+                map_inference_threshold=map_inference_threshold,
+            )
         )
 
         # The raw documents stream into the staging table while they are read
@@ -555,6 +591,28 @@ class HardchargerDataFrameReader(
         try:
             if inferrer is not None:
                 structure = inferrer.structure()
+                if not structure:
+                    # Every top-level field was only ever {}: Spark drops them all and gives a
+                    # DataFrame with no columns, as it does for empty input.
+                    self.session._cur.execute(f"DROP TABLE IF EXISTS {staging_table}")
+                    self.session._last_loaded_file = path  # type: ignore
+                    return self.session.createDataFrame(data=[])
+                map_fields = inferrer.map_fields()
+                if map_fields:
+                    logger.info(
+                        "JSON schema inference typed %d object(s) whose keys vary from document to document as "
+                        "MAP(VARCHAR, ...) (mapInferenceThreshold=%s): %s",
+                        len(map_fields),
+                        inferrer.map_inference_threshold,
+                        ", ".join(map_fields[:20]) + (" ..." if len(map_fields) > 20 else ""),
+                    )
+                case_collisions = inferrer.case_collision_fields()
+                if case_collisions:
+                    logger.warning(
+                        "JSON objects whose keys differ only in case are kept as JSON text (a DuckDB struct "
+                        "can't hold both; query them with get_json_object()): %s",
+                        ", ".join(case_collisions[:20]) + (" ..." if len(case_collisions) > 20 else ""),
+                    )
                 collapsed = inferrer.collapsed_fields()
                 if collapsed:
                     logger.warning(
@@ -652,18 +710,568 @@ class HardchargerDataFrameReader(
         return df
 
 
+# --- Writing ------------------------------------------------------------------------------------
+
+# A client-side overwrite replaces a folder only if every entry in it is a regular file a Parquet
+# write makes (this writer's or Spark's), or one of the harmless files operating systems and Spark
+# leave next to them. Anything else (another file, a sub-folder, a link) and it refuses, so a
+# mistyped path can't delete someone's files.
+_CLIENT_WRITE_OWN_FILES = re.compile(r"^(part-.*\.parquet|\..*\.crc|_SUCCESS|_committed_.*|_started_.*)$")
+_CLIENT_WRITE_HARMLESS_FILES = {".DS_Store", "desktop.ini", "Thumbs.db", "_metadata", "_common_metadata"}
+
+# A URL: a scheme of two or more letters (so a Windows drive letter isn't one) and a slash
+# ("s3://...", "dbfs:/..."); "run:1/out" is a relative path.
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:/")
+# Folders this writer leaves inside a target when a process dies mid-append. One younger than
+# this may belong to an append still running elsewhere, so it isn't taken as a leftover.
+_CLIENT_WRITE_OWN_FOLDERS = re.compile(r"^\.sqlframe-hardcharger-staging-[0-9a-f]+$")
+_CLIENT_WRITE_STALE_SECONDS = 3600
+
+# How much of a result a client-side write fetches at a time, estimated from each row's size as
+# text. The server sizes result batches by rows only (result_batch_rows, 122,880 by default),
+# which for wide rows is gigabytes per batch, so the writer fetches rowid ranges whose estimated
+# size the server adds up, rather than the result as one stream.
+_CLIENT_WRITE_PAGE_BYTES = 128 * 1024 * 1024
+
+# Spark's parquet compression names: what pyarrow calls them (None: uncompressed), and the
+# extension Spark puts in the file name.
+_PARQUET_CODECS: t.Dict[str, t.Tuple[t.Optional[str], str]] = {
+    "none": (None, ""),
+    "uncompressed": (None, ""),
+    "snappy": ("snappy", ".snappy"),
+    "gzip": ("gzip", ".gz"),
+    "zstd": ("zstd", ".zstd"),
+    "lz4": ("lz4", ".lz4raw"),
+    "brotli": ("brotli", ".br"),
+}
+
+_WRITE_MODES = {"error", "errorifexists", "default", "ignore", "overwrite", "append"}
+
+# Columns of the temporary table a client-side write pages through: a user column named rowid
+# (which would hide DuckDB's rowid) is renamed to this while paging.
+_PAGING_ROWID_COLUMN = "__sqlframe_hardcharger_rowid"
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _quote_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _copy_options_sql(options: t.Dict[str, t.Any]) -> str:
+    """``COPY ... TO`` options as SQL: names must be plain identifiers, values become literals
+    unless they are plain words or numbers (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 1)."""
+    parts = []
+    for name, value in options.items():
+        if value is None or value == []:
+            continue
+        if name == "partitionBy":
+            # Spark's partitionBy("a", "b") is DuckDB's PARTITION_BY (a, b).
+            columns = [value] if isinstance(value, str) else list(value)
+            parts.append(f"PARTITION_BY ({', '.join(_quote_identifier(str(column)) for column in columns)})")
+            continue
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(name)):
+            raise ValueError(f"Invalid write option name: {name!r}")
+        if isinstance(value, bool):
+            rendered = "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            rendered = str(value)
+        elif re.fullmatch(r"[A-Za-z0-9_.]+", str(value)):
+            rendered = str(value)
+        else:
+            rendered = _quote_literal(str(value))
+        parts.append(f"{name} {rendered}")
+    return ", ".join(parts)
+
+
+class _ClientWritePlan(t.NamedTuple):
+    path: str  # as the user gave it, for messages
+    target: str  # absolute, ~ expanded
+    mode: str
+    codec: t.Optional[str]
+    extension: str  # e.g. ".snappy.parquet"
+    max_records: int
+    exists: bool
+    skip: bool  # mode ignore and the target exists
+
+
+def _normalize_mode(mode: t.Optional[str]) -> str:
+    normalized = (mode or "error").lower()
+    if normalized == "none":
+        normalized = "error"
+    if normalized not in _WRITE_MODES:
+        raise ValueError(f"Unsupported mode: {mode!r} (one of {sorted(_WRITE_MODES)})")
+    return "error" if normalized in ("errorifexists", "default") else normalized
+
+
+def _foreign_entries(folder: str) -> t.List[str]:
+    """Entries of ``folder`` an overwrite must not delete: anything that isn't a regular file
+    named as a Parquet write (or the OS) names its files."""
+    foreign = []
+    for entry in os.scandir(folder):
+        own = (
+            entry.is_file(follow_symlinks=False)
+            and (_CLIENT_WRITE_OWN_FILES.match(entry.name) or entry.name in _CLIENT_WRITE_HARMLESS_FILES)
+        ) or (
+            entry.is_dir(follow_symlinks=False)
+            and bool(_CLIENT_WRITE_OWN_FOLDERS.match(entry.name))
+            and time.time() - entry.stat(follow_symlinks=False).st_mtime > _CLIENT_WRITE_STALE_SECONDS
+        )
+        if not own:
+            foreign.append(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else ""))
+    return sorted(foreign)
+
+
+def _plan_client_side_write(
+    path: t.Any, mode: t.Optional[str], file_format: t.Optional[str], options: t.Dict[str, t.Any]
+) -> _ClientWritePlan:
+    """Check everything a client-side write needs before anything runs: the arguments, and what is
+    at the target now. Raises on anything it can't do; nothing is written or changed here."""
+    file_format = (file_format or "parquet").lower()
+    if file_format != "parquet":
+        raise ValueError(f"clientSideWrite writes parquet only, not {file_format!r}")
+    if options.pop("partitionBy", None):
+        raise NotImplementedError("clientSideWrite does not support partitionBy")
+    compression_name = str(options.pop("compression", None) or "snappy").lower()
+    if compression_name not in _PARQUET_CODECS:
+        raise ValueError(f"Unsupported parquet compression {compression_name!r}: one of {sorted(_PARQUET_CODECS)}")
+    codec, codec_extension = _PARQUET_CODECS[compression_name]
+    max_records_option = options.pop("maxRecordsPerFile", None)
+    try:
+        max_records = int(max_records_option or 0)
+    except (TypeError, ValueError):
+        raise ValueError(f"maxRecordsPerFile must be a whole number, got {max_records_option!r}") from None
+    if max_records < 0:
+        raise ValueError(f"maxRecordsPerFile must be 0 (no limit) or more, got {max_records}")
+    ignored = {k for k, v in options.items() if v is not None}
+    if ignored:
+        logger.warning("Writing parquet client-side; ignoring unsupported options: %s", sorted(ignored))
+    write_mode = _normalize_mode(mode=mode)
+
+    path = "" if path is None else str(path)
+    local = path
+    if path[:5].lower() == "file:":
+        # file:/abs, file:///abs and file://localhost/abs (percent-encoded) are local paths.
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(path)
+        if parsed.netloc not in ("", "localhost"):
+            raise ValueError(f"clientSideWrite writes to this machine; {path!r} names host {parsed.netloc!r}")
+        local = urllib.parse.unquote(parsed.path)
+    elif _URL_SCHEME.match(path):
+        raise ValueError(
+            f"clientSideWrite writes to the client's file system; {path!r} is a URL "
+            "(leave clientSideWrite off to have the server write it)"
+        )
+    if not local.strip():
+        raise ValueError("clientSideWrite needs a path")
+    target = os.path.abspath(os.path.expanduser(local))
+    exists = os.path.lexists(target)
+    if exists:
+        if os.path.islink(target):
+            if write_mode == "ignore":
+                return _ClientWritePlan(path, target, write_mode, codec, "", max_records, exists, True)
+            if write_mode == "append" and os.path.isdir(target):
+                target = os.path.realpath(target)  # append writes into the folder the link names
+            elif write_mode == "error":
+                raise FileExistsError(f"Path already exists: {path}")
+            else:
+                raise FileExistsError(
+                    f"{path} is a symbolic link; give the folder it points to ({os.path.realpath(target)})"
+                )
+        if not os.path.isdir(target):
+            if write_mode == "ignore":
+                return _ClientWritePlan(path, target, write_mode, codec, "", max_records, exists, True)
+            raise FileExistsError(f"{path} is a file, not a folder of part files; it is left as it is")
+        if write_mode == "error":
+            raise FileExistsError(f"Path already exists: {path}")
+        if write_mode == "overwrite":
+            foreign = _foreign_entries(folder=target)
+            if foreign:
+                raise FileExistsError(
+                    f"Refusing to overwrite {path}: it holds things a parquet write didn't make "
+                    f"({', '.join(foreign[:5])}{' ...' if len(foreign) > 5 else ''})"
+                )
+    return _ClientWritePlan(
+        path=path,
+        target=target,
+        mode=write_mode,
+        codec=codec,
+        extension=f"{codec_extension}.parquet",
+        max_records=max_records,
+        exists=exists,
+        skip=exists and write_mode == "ignore",
+    )
+
+
+class _StagedWrite(t.NamedTuple):
+    plan: _ClientWritePlan
+    staging: str
+    created_parents: t.List[str]
+    rows: int
+
+
+def _stage_client_side_write(cur: t.Any, table: str, plan: _ClientWritePlan) -> _StagedWrite:
+    """Fetch ``table`` (a temporary table this writer created) and write it, as Spark lays files
+    out, into a staging folder: ``part-00000-<id>-c000<ext>`` files (the ``cNNN`` counter rolls
+    with ``maxRecordsPerFile``) and an empty ``_SUCCESS``. Nothing at the target changes; on any
+    failure the staging folder (and any parent folder made for it) is removed.
+
+    Rows are fetched in rowid ranges whose estimated size (each row's length as text, added up
+    by the server) is about ``_CLIENT_WRITE_PAGE_BYTES``; a single row larger than that is
+    fetched on its own."""
+    import pyarrow.parquet as pa_parquet
+
+    target = plan.target
+    parent = os.path.dirname(target)
+    created_parents: t.List[str] = []
+    probe = parent
+    while probe and not os.path.exists(probe):
+        created_parents.append(probe)
+        probe = os.path.dirname(probe)
+    os.makedirs(parent, exist_ok=True)
+    token = uuid.uuid4().hex[:12]
+    if plan.mode == "append" and plan.exists:
+        # Inside the folder, so the final moves never cross file systems (the folder may be a mount).
+        staging = os.path.join(target, f".sqlframe-hardcharger-staging-{token}")
+    else:
+        staging = os.path.join(parent, f".{os.path.basename(target)}.sqlframe-hardcharger-{token}")
+    os.makedirs(staging)
+    write_id = uuid.uuid4()
+    rows = files = 0
+    try:
+        # A user column named rowid would hide DuckDB's rowid: rename it while paging, and back.
+        cur.execute(f"DESCRIBE {table}")
+        columns = [row[0] for row in cur.fetchall()]
+        renamed = [name for name in columns if name.lower() == "rowid"]
+        select_list = "*"
+        if renamed:
+            cur.execute(f"ALTER TABLE {table} RENAME COLUMN {_quote_identifier(renamed[0])} TO {_PAGING_ROWID_COLUMN}")
+            cur.fetchall()
+            select_list = f"* RENAME ({_PAGING_ROWID_COLUMN} AS {_quote_identifier(renamed[0])})"
+        try:
+            cur.execute(f"SELECT count(*) FROM {table}")
+            total_rows = cur.fetchall()[0][0]
+            row_alias = "__sqlframe_hardcharger_row"
+            cur.execute(
+                f"SELECT min(rowid) AS start FROM ("
+                f"SELECT rowid, sum(strlen(CAST({row_alias} AS VARCHAR))) "
+                f"OVER (ORDER BY rowid ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before "
+                f"FROM {table} AS {row_alias}) "
+                f"GROUP BY floor(coalesce(before, 0) / {_CLIENT_WRITE_PAGE_BYTES}) ORDER BY start"
+            )
+            starts = [row[0] for row in cur.fetchall()] or [0]
+            bounds = list(zip(starts, starts[1:] + [total_rows]))
+
+            writer: t.Any = None
+            in_file = 0
+            schema: t.Any = None
+
+            def open_file(counter: int) -> t.Any:
+                name = f"part-00000-{write_id}-c{counter:03d}{plan.extension}"
+                return pa_parquet.ParquetWriter(
+                    where=os.path.join(staging, name), schema=schema, compression=plan.codec or "none"
+                )
+
+            try:
+                for start, stop in bounds:
+                    cur.execute(
+                        f"SELECT {select_list} FROM {table} AS __sqlframe_hardcharger_page "
+                        # Qualified: a renamed user column "rowid" in the output would win an unqualified one.
+                        f"WHERE __sqlframe_hardcharger_page.rowid >= {start} "
+                        f"AND __sqlframe_hardcharger_page.rowid < {stop} "
+                        "ORDER BY __sqlframe_hardcharger_page.rowid"
+                    )
+                    page = cur.fetch_arrow_table()
+                    if schema is None:
+                        schema = page.schema
+                    for batch in page.to_batches():
+                        offset = 0
+                        while offset < batch.num_rows:
+                            if writer is None:
+                                writer = open_file(counter=files)
+                                files += 1
+                                in_file = 0
+                            take = batch.num_rows - offset
+                            if plan.max_records:
+                                take = min(take, plan.max_records - in_file)
+                            writer.write_batch(batch.slice(offset=offset, length=take))
+                            offset += take
+                            in_file += take
+                            rows += take
+                            if plan.max_records and in_file >= plan.max_records:
+                                writer.close()
+                                writer = None
+                    del page
+                    # Keep the staging folder's time current: an overwrite treats one untouched
+                    # for an hour as a dead process's leftover.
+                    os.utime(staging)
+                if files == 0:
+                    if schema is None:
+                        cur.execute(f"SELECT {select_list} FROM {table} LIMIT 0")
+                        schema = cur.fetch_arrow_table().schema
+                    # No rows: Spark still writes one file holding the schema.
+                    writer = open_file(counter=0)
+                    files = 1
+            finally:
+                if writer is not None:
+                    writer.close()
+        finally:
+            if renamed:
+                with contextlib.suppress(Exception):
+                    cur.execute(
+                        f"ALTER TABLE {table} RENAME COLUMN {_PAGING_ROWID_COLUMN} TO {_quote_identifier(renamed[0])}"
+                    )
+                    cur.fetchall()
+        if rows != total_rows:
+            raise RuntimeError(
+                f"Client-side write read {rows} row(s) of {total_rows}; nothing was written to {plan.path}"
+            )
+        open(os.path.join(staging, "_SUCCESS"), "w").close()
+    except BaseException:
+        _abort_client_side_write(staged=_StagedWrite(plan, staging, created_parents, rows))
+        raise
+    return _StagedWrite(plan=plan, staging=staging, created_parents=created_parents, rows=rows)
+
+
+def _abort_client_side_write(staged: _StagedWrite) -> None:
+    """Remove a staged write that won't be committed, and parent folders made for it."""
+    shutil.rmtree(staged.staging, ignore_errors=True)
+    for folder in staged.created_parents:
+        with contextlib.suppress(OSError):
+            os.rmdir(folder)
+
+
+def _commit_client_side_write(staged: _StagedWrite) -> None:
+    """Move a staged write into place. An append moves all of its files into the folder or none.
+    A new or overwritten target is swapped in: an existing folder is checked again (the fetch may
+    have taken hours), set aside, and put back if the swap fails, Ctrl-C included. If something
+    else appeared at the target meanwhile (another writer), it is left alone, and the error says
+    where the set-aside folder is. Any failure removes the staging folder."""
+    plan, staging, target = staged.plan, staged.staging, staged.plan.target
+    if plan.mode == "append" and plan.exists:
+        moved: t.List[str] = []
+        try:
+            for name in sorted(os.listdir(staging), key=lambda n: n == "_SUCCESS"):
+                destination = os.path.join(target, name)
+                if name != "_SUCCESS" and os.path.lexists(destination):
+                    raise FileExistsError(f"{destination} appeared during the write")
+                os.replace(os.path.join(staging, name), destination)
+                moved.append(name)
+            os.rmdir(staging)
+        except BaseException:
+            for name in moved:  # all or none: take back what was moved in
+                if name != "_SUCCESS":
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(target, name))
+            _abort_client_side_write(staged=staged)
+            raise
+        return
+
+    parent = os.path.dirname(target)
+    backup = os.path.join(parent, f".{os.path.basename(target)}.sqlframe-hardcharger-old-{uuid.uuid4().hex[:12]}")
+    backed_up = False
+    try:
+        if plan.mode == "overwrite" and os.path.lexists(target):
+            if os.path.islink(target) or not os.path.isdir(target):
+                raise FileExistsError(f"{plan.path} changed during the write; nothing was replaced")
+            foreign = _foreign_entries(folder=target)
+            if foreign:
+                raise FileExistsError(
+                    f"Refusing to overwrite {plan.path}: things a parquet write didn't make appeared "
+                    f"during the write ({', '.join(foreign[:5])})"
+                )
+            os.rename(target, backup)
+            backed_up = True
+        os.rename(staging, target)
+    except BaseException as failure:
+        _abort_client_side_write(staged=staged)
+        if backed_up:
+            if os.path.lexists(target):
+                # Not ours: another writer put something there between our two renames.
+                raise FileExistsError(
+                    f"{plan.path} was written by something else during this write; it was left as it is, "
+                    f"and the previous data is at {backup}"
+                ) from failure
+            try:
+                os.rename(backup, target)
+            except OSError as restore_failure:
+                raise OSError(
+                    f"Writing {plan.path} failed ({failure}), and putting the previous data back failed too "
+                    f"({restore_failure}): it is at {backup}"
+                ) from failure
+        raise
+    if backed_up:
+        try:
+            shutil.rmtree(backup)
+        except BaseException as cleanup:
+            logger.warning(
+                "Wrote %s, but the previous data set aside at %s was not removed: %r", plan.path, backup, cleanup
+            )
+            if isinstance(cleanup, KeyboardInterrupt):
+                raise
+
+
+def _write_client_side_from_table(cur: t.Any, table: str, plan: _ClientWritePlan) -> int:
+    """Stage ``table`` as Parquet files and move them into place; returns the rows written."""
+    staged = _stage_client_side_write(cur=cur, table=table, plan=plan)
+    _commit_client_side_write(staged=staged)
+    return staged.rows
+
+
 class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "HardchargerDataFrame"]):
+    def saveAsTable(
+        self,
+        name: str,
+        format: t.Optional[str] = None,
+        mode: t.Optional[str] = None,
+        partitionBy: t.Optional[t.Union[str, t.List[str]]] = None,
+        **options: OptionalPrimitiveType,
+    ) -> HardchargerDataFrameWriter:
+        """Saves the DataFrame as a table on the server, as SQLFrame does; with a ``path`` (an
+        option or keyword) it also writes the data there as files of ``format`` (default
+        parquet), as Spark's ``saveAsTable`` does for a table with a path. The files go to the
+        server's file system, or to the client's with ``.option("clientSideWrite", True)``.
+
+        The file write is checked before anything changes, the DataFrame is evaluated once (the
+        table and the files hold the same rows), and ``mode("ignore")`` with an existing table
+        writes nothing. Client-side, the files are written to a staging folder before the table
+        statement and moved into place after it (dropped if the statement fails; if the final
+        move fails, the error says the table was already saved). Files the server writes are
+        written before the table statement, so if that statement fails, the new file stays. SQLFrame ignores ``.format(...)`` and ``.option("path", ...)`` here, so
+        ``df.write.format("parquet").option("path", p).saveAsTable(t)`` used to save the table
+        and silently write no files.
+        """
+        all_options: t.Dict[str, t.Any] = {
+            **self.state_options,
+            **{k: v for k, v in options.items() if v is not None},
+        }
+        path = all_options.pop("path", None)
+        file_format = format or self._state_format_to_write
+        if not path:
+            if file_format:
+                logger.info(
+                    "saveAsTable(%r): format %r has no effect without a path; the table is a Hardcharger table",
+                    name,
+                    file_format,
+                )
+            return super().saveAsTable(name=name, mode=mode)
+
+        requested_mode = mode or self._mode
+        write_mode = _normalize_mode(mode=None if requested_mode is None else str(requested_mode))
+        client_side = _truthy(all_options.pop("clientSideWrite", False))
+        session = self._df.session
+        plan: t.Optional[_ClientWritePlan] = None
+        server_skip = False
+        if client_side:
+            plan = _plan_client_side_write(
+                path=path, mode=write_mode, file_format=file_format, options={**all_options, "partitionBy": partitionBy}
+            )
+        else:
+            if write_mode == "append":
+                raise NotImplementedError("Append mode not supported for files the server writes (use clientSideWrite)")
+            if partitionBy:
+                raise NotImplementedError("partitionBy is not supported for files the server writes")
+            _copy_options_sql(options={"format": file_format or "parquet", **all_options})  # validate now
+            # The same existence check df.write.parquet(path) makes, before anything changes.
+            _, server_skip = self._validate_mode(str(path), write_mode)
+        if write_mode == "ignore" and session.catalog.tableExists(name):
+            return self
+        files_wanted = (plan is not None and not plan.skip) or (plan is None and not server_skip)
+        if write_mode == "error" and session.catalog.tableExists(name):
+            raise FileExistsError(f"Table {name} already exists (mode error); nothing was written")
+
+        # Evaluate the DataFrame once; the table and the files are both made from that result.
+        snapshot = f"sqlframe_hardcharger_save_{uuid.uuid4().hex[:12]}"
+        expressions = self._df._get_expressions()
+        for expression in expressions[:-1]:
+            session._collect(expression)
+        session._cur.execute(f"CREATE TEMPORARY TABLE {snapshot} AS {session._to_sql(expressions[-1])}")
+        session._cur.fetchall()
+        try:
+            snapshot_df = session._dataframe_over_table(table_name=snapshot)
+            table_mode = "overwrite" if write_mode == "overwrite" else ("append" if write_mode == "append" else None)
+            # What can fail for outside reasons (the fetch, the Parquet write, the server's COPY)
+            # runs before the table changes. Client-side, the files are staged first and moved
+            # into place after the table statement; if that statement fails, they are dropped.
+            staged: t.Optional[_StagedWrite] = None
+            if plan is not None and files_wanted:
+                with session._conn.cursor() as cur:
+                    staged = _stage_client_side_write(cur=cur, table=snapshot, plan=plan)
+            elif plan is None and files_wanted:
+                self._copy_to_server_path(
+                    sql=f"SELECT * FROM {snapshot}",
+                    path=str(path),
+                    options={"format": file_format or "parquet", **all_options},
+                )
+            try:
+                _BaseDataFrameWriter.saveAsTable(snapshot_df.write, name=name, mode=table_mode)
+            except BaseException:
+                if staged is not None:
+                    _abort_client_side_write(staged=staged)
+                raise
+            if staged is not None:
+                try:
+                    _commit_client_side_write(staged=staged)
+                except BaseException as failure:
+                    raise RuntimeError(
+                        f"Table {name} was saved ({write_mode}), but moving its files into {staged.plan.path} "
+                        f"failed: {failure!r}. Don't simply retry an append: the table already has the rows."
+                    ) from failure
+                logger.info("Wrote %d row(s) of table %s to %s client-side", staged.rows, name, staged.plan.path)
+        finally:
+            with contextlib.suppress(Exception):
+                session._cur.execute(f"DROP TABLE IF EXISTS {snapshot}")
+                session._cur.fetchall()
+        return self
+
+    def _copy_to_server_path(self, sql: str, path: str, options: t.Dict[str, t.Any]) -> None:
+        self._df.session._collect(f"COPY ({sql}) TO {_quote_literal(path)} ({_copy_options_sql(options=options)})")
+
     def _write(self, path: str, mode: t.Optional[str], **options):  # type: ignore
+        client_side = _truthy(options.pop("clientSideWrite", False))
+        if client_side:
+            plan = _plan_client_side_write(
+                path=path, mode=mode, file_format=options.pop("format", None), options=options
+            )
+            if plan.skip:
+                return
+            self._write_client_side(plan=plan)
+            return
         mode, skip = self._validate_mode(path, mode)
         if skip:
             return
         if mode == "append":
             raise NotImplementedError("Append mode not supported")
-        options = to_csv(options, equality_char=" ")  # type: ignore
+        if options.get("partitionBy") is None:
+            options.pop("partitionBy", None)
         expressions = self._df._get_expressions()
-        for i, expression in enumerate(expressions):
-            if i < len(expressions) - 1:
-                self._df.session._collect(expressions)
-            else:
-                sql = self._df.session._to_sql(expression)
-                self._df.session._collect(f"COPY ({sql}) TO '{path}' ({options})")
+        for expression in expressions[:-1]:
+            self._df.session._collect(expression)
+        sql = self._df.session._to_sql(expressions[-1])
+        self._copy_to_server_path(sql=sql, path=path, options=options)
+
+    def _write_client_side(self, plan: _ClientWritePlan) -> None:
+        """Materialize the DataFrame on the server as a temporary table, then write it on the
+        client (see :func:`_write_client_side_from_table`). The table is dropped afterwards; a
+        failure to drop it (a session that ended) doesn't undo a finished write."""
+        session = self._df.session
+        expressions = self._df._get_expressions()
+        for expression in expressions[:-1]:
+            session._collect(expression)
+        sql = session._to_sql(expressions[-1])
+        result_table = f"sqlframe_hardcharger_write_{uuid.uuid4().hex[:12]}"
+        started = time.perf_counter()
+        # A dedicated cursor, as ingest() uses, so the session's cursor is left alone.
+        with session._conn.cursor() as cur:
+            cur.execute(f"CREATE TEMPORARY TABLE {result_table} AS {sql}")
+            cur.fetchall()
+            try:
+                rows = _write_client_side_from_table(cur=cur, table=result_table, plan=plan)
+            finally:
+                with contextlib.suppress(Exception):
+                    cur.execute(f"DROP TABLE IF EXISTS {result_table}")
+                    cur.fetchall()
+        logger.info("Wrote %d row(s) to %s client-side in %.2fs", rows, plan.path, time.perf_counter() - started)

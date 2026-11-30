@@ -6,6 +6,104 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-11-30
+
+### Added
+
+- **Parquet written on the client:** `df.write.option("clientSideWrite", True).parquet(path)`
+  writes the result to the client's file system, laid out as Spark lays it out (a folder of
+  `part-00000-<id>-c000.snappy.parquet` files and `_SUCCESS`). The server keeps the result as a
+  temporary table and adds up each row's size (as text); the client fetches row ranges of about
+  128 MB of that estimate at a time, in order, so its memory stays bounded whatever the row
+  sizes (within a few times that for lists of numbers; the server's own result batches are
+  counted in rows, 122,880 by default, which for 100 KB rows is gigabytes). Everything is checked before anything runs. Files are written to a
+  staging folder and moved into place at the end: an overwrite sets the old folder aside and puts
+  it back if anything fails (Ctrl-C included); an append moves all of its files in or none.
+  Overwrite replaces only a folder of Parquet part files (and `.DS_Store`, `_metadata` and the
+  like); it refuses a symbolic link, a plain file, a sub-folder or any other file. Modes `error`
+  (also `errorifexists`, `default`), `ignore`, `overwrite`, `append`; options `compression`
+  (`snappy`, `zstd`, `gzip`, `lz4`, `brotli`, `none`, named in the file as Spark does) and
+  `maxRecordsPerFile`. `~` is the home folder and `file://` a local path; other URLs are refused.
+  Without the option, the server writes the file as before.
+- **`saveAsTable()` with a path,** as Spark has it: `df.write.format("parquet").option("path", p)
+  .saveAsTable(t)` saves the table and writes the files to `p` (on the client with
+  `clientSideWrite`). SQLFrame silently ignored the format and path there, so the files that line
+  promised were never written. The file write is checked before the table changes (an existing
+  path in mode `error` too, also for files the server writes), the DataFrame is evaluated once
+  (the table and the files hold the same rows), the files are written before the table changes
+  and moved into place after it, and `mode("ignore")` with an existing table writes nothing.
+- `spark.read.schema(schema)`, as in Spark. A `schema=` given to `json()`, `csv()` or `load()`
+  still takes precedence; an empty schema is refused rather than taken as "infer".
+- `StructType.fromJson()` (and `StructField`, `ArrayType`, `MapType`) read PySpark's JSON form of a
+  schema (`df.schema.json()`), with or without a top-level `"type"`, as PySpark does; `void` reads
+  as a string. They are added to SQLFrame's own type classes, so `isinstance(df.schema, StructType)`
+  still holds. (SQLFrame's types have no `.json()` to write that form.)
+- `F.map_values()` and `F.map_entries()`, which SQLFrame doesn't offer on DuckDB, though DuckDB
+  has both with Spark's result shapes; type stubs for them and `F.map_keys()`.
+
+### Changed
+
+- **Objects keyed by ids are inferred as MAPs.** Spark's inference unions every key it ever sees;
+  an object whose keys are data (ids or dates, a different set in each document, as in many
+  MongoDB exports) made that a struct with a field per key, millions of them. Such an object is now
+  inferred as `MAP(VARCHAR, <value type>)` by DuckDB's rule for `read_json`, with one deliberate
+  difference: more than `mapInferenceThreshold` (default 200) distinct keys, and either each key
+  appears on average in fewer than 10% of the non-empty objects seen there (decided while
+  inferring, which keeps the running schema small), or the values all merge into one type without
+  a conflict (nulls, `""` and integers next to floats agree; decided once on the whole input) and
+  the keys appear in fewer than half of the objects, or the object was seen once. So id-keyed data
+  is a MAP as soon as more than 200 keys have been seen, while a wide record, whose keys are in
+  nearly every object, stays a struct as in Spark even when all its fields share one type (DuckDB
+  would make that a MAP). Every object is counted, so empty objects change nothing and a few sparse
+  records don't fold a wide one; the under-10% part is decided as the documents are read, so an
+  unusual order (many sparse objects before the full ones) can still give a MAP. The top level
+  always gives one column per key. `.option("mapInferenceThreshold", None)` gives Spark's
+  struct-per-key schema back. With the option off, the inferred schema equals PySpark 4.3's on a
+  differential fuzz of 400 files (800 comparisons), empty strings and empty objects included,
+  except where nested keys differ only in case (`a` and `A`): a DuckDB struct can't hold both, so
+  that object stays JSON text (the read used to fail).
+- Requires SQLFrame 4.11.1 or newer, below 4.12 (was 4.9.0, uncapped), sqlglot 30.35.0 (was
+  30.22.0), `adbc-driver-hardcharger` 2.7.2 (was 2.7.0; CI builds the driver from its v2.7.2
+  release commit), pyarrow 26.0.1 and, for the `pandas` extra, pandas 3.1.1. SQLFrame 4.11.0 and
+  4.11.1 came out on 2026-11-30 and allow sqlglot up to 30.35, so a fresh install got versions no
+  release had been tested with; the cap keeps the next SQLFrame minor out until it is tested.
+  SQLFrame's engine suite is vendored again, from v4.11.1.
+- CI runs on Arm runners (`ubuntu-24.04-arm`), and the lowest-versions job fails unless every
+  dependency installed at exactly its floor.
+
+### Fixed
+
+- **`spark.read.json()` no longer takes hours on objects keyed by ids.** Inference copied the whole
+  growing schema for every document, so an object keyed by ids made it quadratic: 10 GB of patient
+  forms (62,481 documents with 90 unique keys each) took 4.5 hours, long enough for the access
+  token to expire before the next statement. With such objects inferred as MAPs (above) the same
+  10 GB loads in minutes: inference runs at a steady 3.4 ms per document (about 3.5 minutes for
+  the 62,481), and the whole read took 5 to 8 minutes on an M-series Mac shared with other heavy
+  work (load average around 100). The client peaked at 0.6 GB for the load plus a client-side
+  Parquet write of the result. (Ids used as top-level keys
+  still grow the schema, as they would in Spark: every top-level key is a column.)
+- **Empty strings and empty objects infer as Spark infers them:** `""` is a null (so a field that
+  is `""` in some documents and a number in others is a number, and `""` reads as NULL), and a
+  field that is only ever `{}` is dropped. The `{}` field used to fail the whole read ("Empty
+  object in JSON structure").
+- **A `StructType` schema keeps every field, whatever its name.** Nested fields named `$oid`,
+  `$date` or `@type` were silently dropped, and a hyphen, dot, space or reserved word emptied the
+  struct inside a MAP or failed the read: the schema was flattened to a type string and parsed
+  again. It is now walked as it is, and field names are quoted wherever they become DuckDB type
+  names (also for DDL-string schemas).
+- `F.size()` of a MAP failed with a Binder Error (`array_length(MAP(...))`); it now writes
+  `CAST(CARDINALITY(x) AS BIGINT)`, which counts the entries of a map and the elements of an
+  array, signed as before.
+- A field named `""` is dropped (as Spark does) instead of failing the read, nested keys that
+  differ only in case keep that object as JSON text instead of failing the read, and a file whose
+  every top-level field is only ever `{}` gives a DataFrame with no columns.
+- A server-side write's `partitionBy` is written as DuckDB's `PARTITION_BY (...)`.
+- The server-side write (`df.write.parquet(path)` without `clientSideWrite`) pasted the path into
+  `COPY ... TO '<path>'` unquoted: a path with `'` failed, and a crafted one could run another
+  statement. Paths and option values are quoted now, and option names must be plain words.
+- A MAP that the nesting budget (`maxNestedFields`) folded to JSON is logged as folded, not as a
+  MAP.
+
 ## [2.3.0] - 2026-11-20
 
 ### Changed

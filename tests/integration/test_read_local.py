@@ -464,3 +464,179 @@ def test_qualified_table_first_then_local_json_read(fresh_session, tmp_path):
     df = fresh_session.read.json(str(f))
 
     assert [(row.id, row.name) for row in df.collect()] == [(1, "Alice")]
+
+
+def _write_id_keyed_forms(path, forms=20, keys=40):
+    """JSONL like IQVIA's patient forms: `attribute` is keyed by ids unique to each document."""
+    with open(path, "w") as f:
+        for n in range(forms):
+            attribute = {
+                f"form{n}_attribute_{i}": {"attributename": f"attribute_{i % 5}", "textvalue": str(i)}
+                for i in range(keys)
+            }
+            f.write(
+                json.dumps(obj={"_id": {"_oid": f"form{n}"}, "form_details": {"attribute": attribute, "code": "c"}})
+                + "\n"
+            )
+
+
+class TestReadJsonMaps:
+    """Objects whose keys are data (ids) come back as MAPs, as DuckDB's read_json infers them,
+    instead of a struct with a field per id that grows with every document."""
+
+    def test_id_keyed_object_is_inferred_as_a_map(self, session, tmp_path):
+        f = tmp_path / "forms.jsonl"
+        _write_id_keyed_forms(path=f)
+
+        df = session.read.json(str(f))
+
+        details = {field.name: field for field in df.schema.fields}["form_details"].dataType
+        attribute_type = {field.name: field.dataType for field in details.fields}["attribute"]
+        assert attribute_type.simpleString() == "map<string, struct<attributename:string, textvalue:string>>"
+        rows = (
+            df.select(
+                df["_id"]["_oid"].alias("form_id"),
+                F.size(df["form_details"]["attribute"]).alias("n"),
+                df["form_details"]["attribute"]["form2_attribute_7"]["textvalue"].alias("v"),
+            )
+            .orderBy("form_id")
+            .collect()
+        )
+        assert sorted((row.form_id, row.n) for row in rows) == sorted((f"form{n}", 40) for n in range(20))
+        assert {row.form_id: row.v for row in rows if row.v is not None} == {"form2": "7"}
+
+    def test_map_entries_unnest_to_rows(self, session, tmp_path):
+        f = tmp_path / "forms.jsonl"
+        _write_id_keyed_forms(path=f)
+
+        df = session.read.json(str(f))
+        # (F.explode() of the map itself into key/value columns is SQLFrame's DuckDB translation,
+        # which writes SQL DuckDB refuses; explode its values or entries instead.)
+        values = df.select(F.explode(F.map_values(df["form_details"]["attribute"])).alias("value"))
+        named = values.select(values["value"]["attributename"].alias("name"))
+        by_name = named.groupBy("name").count().orderBy("name").collect()
+        keys = df.select(F.explode(F.map_keys(df["form_details"]["attribute"])).alias("key"))
+
+        assert [(row.name, row["count"]) for row in by_name] == [(f"attribute_{i}", 160) for i in range(5)]
+        assert keys.where(keys["key"] == "form19_attribute_39").count() == 1
+        entries = df.select(F.explode(F.map_entries(df["form_details"]["attribute"])).alias("entry"))
+        entry = entries.where(entries["entry"]["key"] == "form3_attribute_12").collect()[0].entry
+        assert (entry["key"], entry["value"]["textvalue"]) == ("form3_attribute_12", "12")
+
+    def test_threshold_none_keeps_sparks_struct(self, session, tmp_path):
+        f = tmp_path / "forms.jsonl"
+        _write_id_keyed_forms(path=f, forms=3, keys=5)
+
+        df = session.read.option("mapInferenceThreshold", None).option("maxNestedFields", None).json(str(f))
+        details = {field.name: field for field in df.schema.fields}["form_details"].dataType
+        attribute_type = {field.name: field.dataType for field in details.fields}["attribute"]
+
+        assert attribute_type.simpleString().startswith("struct<form0_attribute_0:struct<")
+        assert len(attribute_type.fields) == 15
+
+    def test_reader_schema_with_a_map_from_spark_json(self, session, tmp_path):
+        from sqlframe_hardcharger.types import StructType
+
+        f = tmp_path / "forms.jsonl"
+        _write_id_keyed_forms(path=f, forms=2, keys=3)
+        schema_json = {
+            "type": "struct",
+            "fields": [
+                {"name": "_id", "type": {"type": "struct", "fields": [{"name": "_oid", "type": "string"}]}},
+                {
+                    "name": "form_details",
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {
+                                "name": "attribute",
+                                "type": {
+                                    "type": "map",
+                                    "keyType": "string",
+                                    "valueType": {
+                                        "type": "struct",
+                                        "fields": [{"name": "textvalue", "type": "string"}],
+                                    },
+                                    "valueContainsNull": True,
+                                },
+                            }
+                        ],
+                    },
+                },
+            ],
+        }
+
+        df = session.read.schema(StructType.fromJson(schema_json)).json(str(f))
+
+        assert [field.name for field in df.schema.fields] == ["_id", "form_details"]
+        rows = df.select(F.size(df["form_details"]["attribute"]).alias("n")).collect()
+        assert [row.n for row in rows] == [3, 3]
+
+    def test_reader_schema_ddl_string_and_json_argument_wins(self, session, tmp_path):
+        f = tmp_path / "people.jsonl"
+        f.write_text(data='{"id": 1, "name": "Alice"}\n')
+
+        assert session.read.schema("id BIGINT").json(str(f)).columns == ["id"]
+        assert session.read.schema("id BIGINT").json(str(f), schema="name STRING").columns == ["name"]
+        with pytest.raises(TypeError, match="StructType or string"):
+            session.read.schema(1)
+
+
+class TestReaderSchemaNames:
+    """A StructType schema keeps every nested field, whatever its name (MongoDB's $oid, JSON-LD's
+    @type, hyphens, spaces, reserved words), in a struct and inside a MAP value."""
+
+    NAMES = ["$oid", "@type", "a-b", "a.b", "text value", "select", "#text"]
+
+    def test_every_declared_field_comes_back(self, session, tmp_path):
+        from sqlframe_hardcharger.types import MapType, StringType, StructField, StructType
+
+        inner = StructType(fields=[StructField(name=name, dataType=StringType()) for name in self.NAMES])
+        schema = StructType(
+            fields=[
+                StructField(name="o", dataType=inner),
+                StructField(name="m", dataType=MapType(keyType=StringType(), valueType=inner)),
+            ]
+        )
+        values = {name: f"v{i}" for i, name in enumerate(self.NAMES)}
+        f = tmp_path / "names.jsonl"
+        f.write_text(data=json.dumps(obj={"o": values, "m": {"k": values}}) + "\n")
+
+        row = session.read.schema(schema).json(str(f)).collect()[0]
+
+        assert {name: row.o[name] for name in self.NAMES} == values
+        assert {name: row.m["k"][name] for name in self.NAMES} == values
+
+    def test_an_empty_schema_is_refused_not_inferred(self, session, tmp_path):
+        from sqlframe_hardcharger.types import StructType
+
+        f = tmp_path / "a.jsonl"
+        f.write_text(data='{"a": 1}\n')
+        with pytest.raises(ValueError, match="no fields"):
+            session.read.schema(StructType()).json(str(f))
+
+
+class TestSizeOfMapsAndArrays:
+    def test_size_is_signed_and_works_on_maps_and_empty_arrays(self, session, tmp_path):
+        f = tmp_path / "s.jsonl"
+        f.write_text(data='{"id": 1, "a": [1, 2, 3], "m": {"k": 1}}\n{"id": 2, "a": [], "m": {}}\n')
+        df = session.read.schema("id BIGINT, a ARRAY<BIGINT>, m MAP<STRING, BIGINT>").json(str(f))
+
+        sized = df.select(
+            "id",
+            (F.size("a") - 1).alias("last_index"),
+            (F.size("a") - F.size("m")).alias("difference"),
+            F.size("m").alias("entries"),
+        ).orderBy("id")
+
+        assert [tuple(row) for row in sized.collect()] == [(1, 2, 2, 1), (2, -1, 0, 0)]
+        assert {field.name: field.dataType.simpleString() for field in sized.schema.fields}["entries"] == "bigint"
+
+
+def test_only_empty_objects_give_a_frame_with_no_columns(session, tmp_path):
+    f = tmp_path / "empty.jsonl"
+    f.write_text(data='{"a": {}}\n{"a": {}, "b": {}}\n')
+
+    df = session.read.json(str(f))  # Spark drops every field: no columns, and no error
+
+    assert [column for column in df.columns if column] == []

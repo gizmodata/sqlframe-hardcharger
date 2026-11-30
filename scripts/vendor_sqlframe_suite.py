@@ -18,7 +18,7 @@ pinned release, with mechanical rewrites only, so it runs against Hardcharger:
   DuckDB-only engine tests take, become ``hardcharger_*`` in every file;
 - the data files the suite reads (tests/fixtures/) are copied too.
 
-Usage: scripts/vendor_sqlframe_suite.py [--ref v4.9.0] [--source DIR]
+Usage: scripts/vendor_sqlframe_suite.py [--ref v4.11.1] [--source DIR]
 Without --source it shallow-clones https://github.com/eakmanrq/sqlframe at --ref.
 """
 
@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 
 REPO = "https://github.com/eakmanrq/sqlframe.git"
-DEFAULT_REF = "v4.9.0"
+DEFAULT_REF = "v4.11.1"
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET = ROOT / "tests" / "sqlframe_suite" / "upstream"
 SUITE_FILES = [
