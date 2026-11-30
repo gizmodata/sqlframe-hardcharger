@@ -39,6 +39,9 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
   table; `CREATE TEMP TABLE ... AS SELECT from_json("json", '<structure>').*` expands them. Keep
   `from_json` (lenient); `CAST(json AS STRUCT(...))` errors on a missing key. JSON reads must
   stream, never accumulate documents.
+- JSON inference must stay linear in the number of documents: an object whose keys keep growing
+  folds to a MAP (`merge_types`, `mapInferenceThreshold`), so the running schema never grows per
+  document. With the threshold off it must equal PySpark's inferred schema field for field.
 - In `session.sql()` strings, quote identifiers with backticks (the input dialect is Spark).
 
 ## Tests
@@ -55,8 +58,8 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
   the suite at the floor. `KNOWN_FAILURES` in that
   conftest are strict xfails with the exception they must raise; each needs a reason outside
   this package.
-- On macOS, run the live tests in a Linux container from the server image (the binary is
-  Linux-only), with the driver library built for Linux.
+- On macOS the live tests also run against the macOS `hardcharger-server` binary (the installer
+  puts it in `~/.hardcharger/bin`); CI runs them on Linux.
 - `scripts/run_readme_examples.py` runs every ```python block of the README against a server on
   port 31337 (user `hardcharger`, password `change-me`, CA trusted via `SSL_CERT_FILE`).
 

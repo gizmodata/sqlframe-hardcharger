@@ -18,6 +18,7 @@ from sqlglot import exp
 from sqlglot.helper import ensure_list
 
 from sqlframe_hardcharger.json_schema import (
+    DEFAULT_MAP_INFERENCE_THRESHOLD,
     DEFAULT_MAX_NESTED_FIELDS,
     JsonSchemaInferrer,
     datatype_to_from_json_structure,
@@ -63,6 +64,7 @@ _LOCAL_READ_HANDLED_OPTIONS = {
     "jsonDocument",
     "samplingRatio",
     "maxNestedFields",
+    "mapInferenceThreshold",
     "columns",
     "ingestParts",
 }
@@ -265,6 +267,25 @@ def _read_local_to_arrow(
 class HardchargerDataFrameReader(
     _BaseDataFrameReader["HardchargerSession", "HardchargerDataFrame", "HardchargerTable"]
 ):
+    def schema(self, schema: t.Union[StructType, str]) -> HardchargerDataFrameReader:
+        """Specifies the input schema, as in Spark: ``spark.read.schema(s).json(path)``.
+
+        Parameters
+        ----------
+        schema : :class:`pyspark.sql.types.StructType` or str
+            a :class:`pyspark.sql.types.StructType` object or a DDL-formatted
+            string (For example ``col0 INT, col1 DOUBLE``).
+
+        A ``schema=`` given to ``json()``, ``csv()``, ``load()`` ... takes
+        precedence over this one.
+        """
+        from sqlframe.base.types import StructType as _StructType
+
+        if not isinstance(schema, (_StructType, str)):
+            raise TypeError(f"schema should be StructType or string, got {type(schema).__name__}")
+        self.state_schema = schema
+        return self
+
     def load(
         self,
         path: t.Optional[PathOrPaths] = None,
@@ -318,6 +339,8 @@ class HardchargerDataFrameReader(
         """
         # Merge state_options with provided options, with provided options taking precedence
         merged_options = {**self.state_options, **options}
+        if not schema:
+            schema = getattr(self, "state_schema", None)
 
         format = format or self.state_format_to_read
         # serverSideRead is our own option, not a DuckDB read_* named
@@ -534,9 +557,19 @@ class HardchargerDataFrameReader(
         max_nested_fields_option = options.get("maxNestedFields", DEFAULT_MAX_NESTED_FIELDS)
         sampling_ratio = float(options.get("samplingRatio") or 1.0)
         max_nested_fields = None if max_nested_fields_option in (None, "", "none") else int(max_nested_fields_option)
+        map_threshold_option = options.get("mapInferenceThreshold", DEFAULT_MAP_INFERENCE_THRESHOLD)
+        map_inference_threshold = (
+            None if map_threshold_option in (None, "", "none", -1, "-1") else int(map_threshold_option)
+        )
 
         inferrer = (
-            None if schema else JsonSchemaInferrer(sampling_ratio=sampling_ratio, max_nested_fields=max_nested_fields)
+            None
+            if schema
+            else JsonSchemaInferrer(
+                sampling_ratio=sampling_ratio,
+                max_nested_fields=max_nested_fields,
+                map_inference_threshold=map_inference_threshold,
+            )
         )
 
         # The raw documents stream into the staging table while they are read
@@ -555,6 +588,15 @@ class HardchargerDataFrameReader(
         try:
             if inferrer is not None:
                 structure = inferrer.structure()
+                map_fields = inferrer.map_fields()
+                if map_fields:
+                    logger.info(
+                        "JSON schema inference typed %d object(s) whose keys vary from document to document as "
+                        "MAP(VARCHAR, ...) (mapInferenceThreshold=%s): %s",
+                        len(map_fields),
+                        inferrer.map_inference_threshold,
+                        ", ".join(map_fields[:20]) + (" ..." if len(map_fields) > 20 else ""),
+                    )
                 collapsed = inferrer.collapsed_fields()
                 if collapsed:
                     logger.warning(

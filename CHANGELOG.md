@@ -6,6 +6,34 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+
+- **`spark.read.json()` no longer takes hours on objects keyed by ids.** Schema inference unioned
+  every key it ever saw, as Spark does, and copied that growing schema for every document, so an
+  object keyed by ids (a different set in each document, as in many MongoDB exports) made
+  inference quadratic: 10 GB of patient forms (62,481 documents with 90 unique keys each, 5.6
+  million struct fields in all) took 4.5 hours, long enough for the access token to expire before
+  the next statement. Such an object is now inferred as `MAP(VARCHAR, <value type>)`, the way
+  DuckDB's own `read_json` does, so inference stays linear: the same 10 GB now loads in about
+  2.5 minutes, with flat client memory (0.3 GB). An object becomes a MAP once more than
+  `mapInferenceThreshold` (default 200, DuckDB's default) distinct keys have been seen under it
+  and that is more than twice what a single object had; objects that are just wide, with much the
+  same keys each time, stay structs, and the top level always gives one column per key.
+  Everything else is inferred exactly as Spark infers it (checked field by field against PySpark
+  4.3); `.option("mapInferenceThreshold", None)` gives Spark's struct-per-key schema back.
+- `F.size()` of a MAP failed with a Binder Error (`array_length(MAP(...))`); it now writes
+  `CARDINALITY`, which counts the entries of a map and the elements of an array.
+
+### Added
+
+- `spark.read.schema(schema)`, as in Spark: `spark.read.schema(schema).json(path)`. A `schema=`
+  given to `json()`, `csv()` or `load()` still takes precedence.
+- `StructType.fromJson()` (and `StructField`, `ArrayType`, `MapType`), Spark's reader for schemas
+  kept as JSON (`df.schema.json()`), on SQLFrame's own type classes, so
+  `isinstance(df.schema, StructType)` still holds.
+- `F.map_values()` and `F.map_entries()`, which SQLFrame doesn't offer on DuckDB, though DuckDB
+  has both with Spark's result shapes.
+
 ## [2.3.0] - 2026-11-20
 
 ### Changed

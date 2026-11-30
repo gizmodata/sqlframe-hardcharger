@@ -16,7 +16,7 @@ is built one record at a time with ``json.loads`` — no columnar
 materialization, no pyarrow schema unification — and memory stays flat
 regardless of file size.
 
-It then adds the one deviation that keeps document-shaped data (MongoDB
+It then adds two deviations that keep document-shaped data (MongoDB
 exports, EHR forms, ...) tractable on this engine: a **nesting budget**. Spark
 happily produces a struct with hundreds of thousands of leaf fields for such
 data because its schema lives in the driver and never crosses a wire. Here it
@@ -28,6 +28,18 @@ raw text, still fully queryable with DuckDB's JSON functions), exactly the
 way Spark itself falls back to a string on a type conflict. Top-level columns
 are never collapsed: the DataFrame always has one column per top-level key,
 which is what Spark-derived pipelines key off.
+
+Before that budget applies, objects whose keys are data rather than field names
+(ids or dates used as keys: ``{"<form id>_attribute_0": {...}, ...}``, a
+different set in every document) are inferred as ``MAP(VARCHAR, value)``, the
+way DuckDB's own ``read_json`` does (its ``map_inference_threshold``). Spark
+would union every key it ever sees into one struct, which grows with every
+document and makes inference quadratic: 62,481 documents with 90 unique keys
+each are 5.6 million struct fields. An object folds to a MAP as soon as more
+than ``map_inference_threshold`` distinct keys have been seen under it and
+that is more than twice as many as the newest single object had, so the
+running schema stays small and inference stays linear. Objects that are only
+wide, with much the same keys every time, stay structs.
 
 The inferred schema is emitted as the *structure* argument of DuckDB's
 ``from_json(json, structure)``, which is lenient in the same way Spark is:
@@ -49,6 +61,8 @@ from sqlglot import exp
 #   "BIGINT" | "DOUBLE" | "BOOLEAN" | "VARCHAR" | "JSON"
 #   ("array", elem)              -> Spark ArrayType
 #   ("struct", {name: type...})  -> Spark StructType
+#   ("map", value_type)          -> Spark MapType(StringType, value_type): an object whose
+#                                   keys are data (see map_inference_threshold)
 InferredType = t.Union[None, str, t.Tuple[str, t.Any]]
 
 _INT64_MIN = -(2**63)
@@ -58,9 +72,22 @@ _INT64_MAX = 2**63 - 1
 #: many fields (counted recursively) collapses to a single JSON column.
 DEFAULT_MAX_NESTED_FIELDS = 1000
 
+#: Default map inference threshold (DuckDB read_json's own default): an object
+#: whose distinct keys across documents exceed this, and more than double the
+#: newest single object's, is inferred as MAP(VARCHAR, value) instead of a struct.
+DEFAULT_MAP_INFERENCE_THRESHOLD = 200
 
-def infer_value_type(value: t.Any) -> InferredType:
-    """Infer the type of one decoded JSON value, Spark-style."""
+
+def _kind(inferred: InferredType) -> t.Optional[str]:
+    if inferred is None:
+        return None
+    return inferred[0] if isinstance(inferred, tuple) else inferred
+
+
+def infer_value_type(value: t.Any, map_threshold: t.Optional[int] = DEFAULT_MAP_INFERENCE_THRESHOLD) -> InferredType:
+    """Infer the type of one decoded JSON value, Spark-style. ``map_threshold``
+    is passed on to :func:`merge_types` for array elements (``None``: never
+    infer a MAP)."""
     if value is None:
         return None
     # bool is a subclass of int in Python; check it first.
@@ -77,30 +104,75 @@ def infer_value_type(value: t.Any) -> InferredType:
     if isinstance(value, list):
         element: InferredType = None
         for item in value:
-            element = merge_types(element, infer_value_type(item))
+            element = merge_types(
+                left=element,
+                right=infer_value_type(value=item, map_threshold=map_threshold),
+                map_threshold=map_threshold,
+            )
         return ("array", element)
     if isinstance(value, dict):
-        return ("struct", {key: infer_value_type(item) for key, item in value.items()})
+        return (
+            "struct",
+            {key: infer_value_type(value=item, map_threshold=map_threshold) for key, item in value.items()},
+        )
     raise TypeError(f"Unsupported JSON value type: {type(value).__name__}")
 
 
-def merge_types(left: InferredType, right: InferredType) -> InferredType:
-    """Merge two inferred types the way Spark's ``compatibleType`` does."""
+def _fold_to_map(
+    value_type: InferredType, fields: t.Iterable[InferredType], map_threshold: t.Optional[int]
+) -> InferredType:
+    """A MAP whose value type is ``value_type`` merged with every one of ``fields``."""
+    for child in fields:
+        value_type = merge_types(left=value_type, right=child, map_threshold=map_threshold)
+    return ("map", value_type)
+
+
+def merge_types(
+    left: InferredType, right: InferredType, map_threshold: t.Optional[int] = DEFAULT_MAP_INFERENCE_THRESHOLD
+) -> InferredType:
+    """Merge two inferred types the way Spark's ``compatibleType`` does, except
+    that an object whose keys keep changing becomes a MAP.
+
+    ``left`` is the running schema and ``right`` the type of the next document
+    (or array element). Merging two structs unions their fields, as Spark does;
+    if the union then has more than ``map_threshold`` fields, and more than
+    twice as many as ``right`` alone, the keys are evidently data, and the
+    object becomes ``("map", <every field's type merged>)``. A struct merged
+    with a MAP joins the MAP. ``map_threshold=None`` keeps Spark's behavior
+    (structs only)."""
     if left is None:
         return right
     if right is None:
         return left
     if left == right:
         return left
-    left_kind = left[0] if isinstance(left, tuple) else left
-    right_kind = right[0] if isinstance(right, tuple) else right
+    left_kind = _kind(left)
+    right_kind = _kind(right)
     if left_kind == "struct" and right_kind == "struct":
+        right_fields = t.cast(t.Tuple[str, t.Dict[str, InferredType]], right)[1]
         merged = dict(t.cast(t.Tuple[str, t.Dict[str, InferredType]], left)[1])
-        for name, right_type in t.cast(t.Tuple[str, t.Dict[str, InferredType]], right)[1].items():
-            merged[name] = merge_types(merged.get(name), right_type)
+        for name, right_type in right_fields.items():
+            merged[name] = merge_types(left=merged.get(name), right=right_type, map_threshold=map_threshold)
+        if map_threshold is not None and len(merged) > map_threshold and len(merged) > 2 * len(right_fields):
+            return _fold_to_map(value_type=None, fields=merged.values(), map_threshold=map_threshold)
         return ("struct", merged)
+    if left_kind == "map" and right_kind == "map":
+        return (
+            "map",
+            merge_types(left=t.cast(tuple, left)[1], right=t.cast(tuple, right)[1], map_threshold=map_threshold),
+        )
+    if {left_kind, right_kind} == {"map", "struct"}:
+        map_type, struct_type = (left, right) if left_kind == "map" else (right, left)
+        return _fold_to_map(
+            value_type=t.cast(tuple, map_type)[1],
+            fields=t.cast(t.Tuple[str, t.Dict[str, InferredType]], struct_type)[1].values(),
+            map_threshold=map_threshold,
+        )
     if left_kind == "array" and right_kind == "array":
-        return ("array", merge_types(t.cast(tuple, left)[1], t.cast(tuple, right)[1]))
+        return (
+            "array",
+            merge_types(left=t.cast(tuple, left)[1], right=t.cast(tuple, right)[1], map_threshold=map_threshold),
+        )
     if {left_kind, right_kind} == {"BIGINT", "DOUBLE"}:
         return "DOUBLE"
     # Anything else is a conflict: Spark falls back to StringType, i.e. the raw
@@ -113,7 +185,7 @@ def count_fields(inferred: InferredType) -> int:
     is measured against."""
     if inferred is None or isinstance(inferred, str):
         return 1
-    if inferred[0] == "array":
+    if inferred[0] in ("array", "map"):
         return count_fields(inferred[1])
     return sum(count_fields(child) for child in inferred[1].values()) or 1
 
@@ -132,8 +204,8 @@ def apply_nesting_budget(inferred: InferredType, max_nested_fields: t.Optional[i
             return node
         if count_fields(node) > max_nested_fields:
             return "JSON"
-        if node[0] == "array":
-            return ("array", _collapse(node[1]))
+        if node[0] in ("array", "map"):
+            return (node[0], _collapse(node[1]))
         return ("struct", {name: _collapse(child) for name, child in node[1].items()})
 
     if inferred[0] == "struct":
@@ -152,7 +224,34 @@ def to_from_json_structure(inferred: InferredType) -> t.Any:
         return inferred
     if inferred[0] == "array":
         return [to_from_json_structure(inferred[1])]
+    if inferred[0] == "map":
+        # from_json's structure has no MAP form of its own; a DuckDB type name
+        # anywhere in the structure is taken as is.
+        return to_duckdb_type(inferred)
     return {name: to_from_json_structure(inferred[1][name]) for name in sorted(inferred[1])}
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def to_duckdb_type(inferred: InferredType) -> str:
+    """The DuckDB type name for an inferred type, struct fields sorted by name
+    like Spark: ``MAP(VARCHAR, STRUCT("a" BIGINT, "b" VARCHAR[]))``. A struct
+    with no fields (only ``{}`` seen) is ``JSON``, since DuckDB has no empty
+    STRUCT type."""
+    if inferred is None:
+        return "VARCHAR"
+    if isinstance(inferred, str):
+        return inferred
+    if inferred[0] == "array":
+        return f"{to_duckdb_type(inferred[1])}[]"
+    if inferred[0] == "map":
+        return f"MAP(VARCHAR, {to_duckdb_type(inferred[1])})"
+    if not inferred[1]:
+        return "JSON"
+    fields = ", ".join(f"{_quote_identifier(name)} {to_duckdb_type(inferred[1][name])}" for name in sorted(inferred[1]))
+    return f"STRUCT({fields})"
 
 
 def datatype_to_from_json_structure(data_type: exp.DataType) -> t.Any:
@@ -185,17 +284,25 @@ class JsonSchemaInferrer:
     max_nested_fields : int or None
         Nesting budget applied by :meth:`structure`; see
         :func:`apply_nesting_budget`.
+    map_inference_threshold : int or None
+        Distinct keys after which an object whose keys keep changing is
+        inferred as a MAP; see :func:`merge_types`. ``None`` never infers a
+        MAP (Spark's behavior, quadratic on data with ids as keys).
     """
 
     def __init__(
         self,
         sampling_ratio: float = 1.0,
         max_nested_fields: t.Optional[int] = DEFAULT_MAX_NESTED_FIELDS,
+        map_inference_threshold: t.Optional[int] = DEFAULT_MAP_INFERENCE_THRESHOLD,
     ) -> None:
         if not 0.0 < sampling_ratio <= 1.0:
             raise ValueError(f"samplingRatio must be in (0, 1], got {sampling_ratio}")
         if max_nested_fields is not None and max_nested_fields < 1:
             raise ValueError(f"maxNestedFields must be >= 1 (or unset), got {max_nested_fields}")
+        if map_inference_threshold is not None and map_inference_threshold < 1:
+            raise ValueError(f"mapInferenceThreshold must be >= 1 (or unset), got {map_inference_threshold}")
+        self.map_inference_threshold = map_inference_threshold
         self.sampling_ratio = sampling_ratio
         self.max_nested_fields = max_nested_fields
         self._random = random.Random(0)
@@ -213,7 +320,19 @@ class JsonSchemaInferrer:
 
     def observe_value(self, value: t.Any) -> None:
         """Fold one already-decoded JSON value into the running schema."""
-        self._schema = merge_types(self._schema, infer_value_type(value))
+        inferred = infer_value_type(value=value, map_threshold=self.map_inference_threshold)
+        if _kind(self._schema) == "struct" and _kind(inferred) == "struct":
+            # The top-level keys are the DataFrame's columns: merge field by
+            # field so the document itself never folds to a MAP, only what is
+            # nested in it.
+            merged = dict(t.cast(tuple, self._schema)[1])
+            for name, child in t.cast(tuple, inferred)[1].items():
+                merged[name] = merge_types(
+                    left=merged.get(name), right=child, map_threshold=self.map_inference_threshold
+                )
+            self._schema = ("struct", merged)
+        else:
+            self._schema = merge_types(left=self._schema, right=inferred, map_threshold=self.map_inference_threshold)
 
     @property
     def inferred(self) -> InferredType:
@@ -236,6 +355,26 @@ class JsonSchemaInferrer:
                 f"in the {self.documents_sampled} sampled document(s)."
             )
         return to_from_json_structure(budgeted)
+
+    def map_fields(self) -> t.List[str]:
+        """Dotted paths of the objects inferred as MAPs (``[]`` marks an
+        array element), for logging."""
+        paths: t.List[str] = []
+
+        def _walk(node: InferredType, path: str) -> None:
+            if not isinstance(node, tuple):
+                return
+            if node[0] == "map":
+                paths.append(path)
+                _walk(node[1], path + "{}")
+            elif node[0] == "array":
+                _walk(node[1], path + "[]")
+            else:
+                for name, child in node[1].items():
+                    _walk(child, f"{path}.{name}" if path else name)
+
+        _walk(self._schema, "")
+        return paths
 
     def collapsed_fields(self) -> t.List[str]:
         """Dotted paths of the subtrees the nesting budget collapsed to JSON —

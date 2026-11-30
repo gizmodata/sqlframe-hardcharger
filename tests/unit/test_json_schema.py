@@ -13,6 +13,7 @@ from sqlframe_hardcharger.json_schema import (
     infer_value_type,
     merge_types,
     structure_to_sql_literal,
+    to_duckdb_type,
     to_from_json_structure,
 )
 
@@ -150,3 +151,104 @@ class TestJsonSchemaInferrer:
             JsonSchemaInferrer(sampling_ratio=0)
         with pytest.raises(ValueError, match="maxNestedFields"):
             JsonSchemaInferrer(max_nested_fields=0)
+
+
+def id_keyed_document(form_id, keys=90):
+    """A document like IQVIA's patient forms: an object keyed by ids unique to the document."""
+    return {
+        "_id": {"_oid": form_id},
+        "details": {
+            "attribute": {
+                f"{form_id}_attribute_{i}": {"name": f"attribute_{i % 15}", "value": "x"} for i in range(keys)
+            },
+            "code": "c",
+        },
+    }
+
+
+class TestMapInference:
+    def test_keys_that_differ_per_document_become_a_map(self):
+        inferrer = infer(*(id_keyed_document(form_id=f"f{n}") for n in range(5)))
+        assert inferrer.structure() == {
+            "_id": {"_oid": "VARCHAR"},
+            "details": {
+                "attribute": 'MAP(VARCHAR, STRUCT("name" VARCHAR, "value" VARCHAR))',
+                "code": "VARCHAR",
+            },
+        }
+        assert inferrer.map_fields() == ["details.attribute"]
+        assert inferrer.collapsed_fields() == []
+
+    def test_running_schema_stays_small(self):
+        # Without folding the union reaches 90 * 2000 = 180,000 fields (and inference is quadratic).
+        inferrer = infer(*(id_keyed_document(form_id=f"f{n}") for n in range(2000)))
+        assert count_fields(inferrer.inferred) == 4
+
+    def test_threshold_none_keeps_sparks_struct(self):
+        inferrer = infer(*(id_keyed_document(form_id=f"f{n}") for n in range(10)), map_inference_threshold=None)
+        assert inferrer.map_fields() == []
+        assert len(inferrer.inferred[1]["details"][1]["attribute"][1]) == 900
+        assert inferrer.structure()["details"] == "JSON"  # 1,801 fields: the nesting budget still applies
+
+    def test_wide_object_with_stable_keys_stays_a_struct(self):
+        wide = {f"field_{i}": i for i in range(300)}
+        inferrer = infer(*({"id": n, "wide": wide} for n in range(5)))
+        assert inferrer.map_fields() == []
+        assert len(inferrer.structure()["wide"]) == 300
+
+    def test_wide_object_with_optional_keys_stays_a_struct(self):
+        # 250 known keys, each document has a different 200 of them: the union never doubles.
+        inferrer = infer(*({"o": {f"k{i}": 1 for i in range(n, n + 200)}} for n in range(0, 50, 10)))
+        assert inferrer.map_fields() == []
+        assert len(inferrer.structure()["o"]) == 240
+
+    def test_small_id_keyed_objects_fold_once_past_the_threshold(self):
+        docs = ({"tags": {f"id{n}_{i}": True for i in range(3)}} for n in range(100))
+        inferrer = infer(*docs, map_inference_threshold=20)
+        assert inferrer.structure() == {"tags": "MAP(VARCHAR, BOOLEAN)"}
+
+    def test_top_level_never_folds(self):
+        inferrer = infer(*({f"col_{n}_{i}": n for i in range(5)} for n in range(100)), map_inference_threshold=10)
+        assert len(inferrer.structure()) == 500
+        assert inferrer.map_fields() == []
+
+    def test_map_values_merge_like_spark_fields(self):
+        docs = [{"m": {f"a{n}_{i}": {"x": 1} for i in range(10)}} for n in range(5)]
+        docs.append({"m": {"late": {"x": 1.5, "y": "s"}}})
+        inferrer = infer(*docs, map_inference_threshold=15)
+        assert inferrer.structure() == {"m": 'MAP(VARCHAR, STRUCT("x" DOUBLE, "y" VARCHAR))'}
+        conflicting = infer(*docs, {"m": {"z": "text"}}, map_inference_threshold=15)
+        assert conflicting.structure() == {"m": "MAP(VARCHAR, VARCHAR)"}
+
+    def test_maps_inside_arrays(self):
+        docs = [{"rows": [{"cells": {f"r{n}_{i}": i for i in range(30)}}]} for n in range(5)]
+        inferrer = infer(*docs, map_inference_threshold=40)
+        assert inferrer.structure() == {"rows": [{"cells": "MAP(VARCHAR, BIGINT)"}]}
+        assert inferrer.map_fields() == ["rows[].cells"]
+
+    def test_merge_types_folds_struct_into_map(self):
+        assert merge_types(left=("map", "BIGINT"), right=("struct", {"a": "DOUBLE"})) == ("map", "DOUBLE")
+        assert merge_types(left=("struct", {"a": "BIGINT"}), right=("map", "BIGINT")) == ("map", "BIGINT")
+        assert merge_types(left=("map", "BIGINT"), right="VARCHAR") == "VARCHAR"
+
+    def test_nesting_budget_counts_a_map_by_its_value(self):
+        wide_value = ("struct", {f"f{i}": "BIGINT" for i in range(5)})
+        inferred = ("struct", {"m": ("map", wide_value), "n": ("map", "BIGINT")})
+        assert apply_nesting_budget(inferred=inferred, max_nested_fields=3) == (
+            "struct",
+            {"m": "JSON", "n": ("map", "BIGINT")},
+        )
+
+    def test_invalid_threshold(self):
+        with pytest.raises(ValueError, match="mapInferenceThreshold"):
+            JsonSchemaInferrer(map_inference_threshold=0)
+
+
+class TestToDuckDBType:
+    def test_types(self):
+        assert to_duckdb_type(None) == "VARCHAR"
+        assert to_duckdb_type(("array", ("map", "BIGINT"))) == "MAP(VARCHAR, BIGINT)[]"
+        assert (
+            to_duckdb_type(("struct", {"b": "VARCHAR", 'we"ird name': ("array", None), "a": ("struct", {})}))
+            == 'STRUCT("a" JSON, "b" VARCHAR, "we""ird name" VARCHAR[])'
+        )

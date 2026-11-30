@@ -29,3 +29,11 @@ def get_json_object(col, path: str):
 
 
 get_json_object.unsupported_engines = []  # type: ignore[attr-defined]
+
+
+# SQLFrame marks these unsupported on DuckDB, but all they write is MAP_VALUES(m) and
+# MAP_ENTRIES(m), which DuckDB has with Spark's result shapes (an array of the values; an array
+# of {key, value} structs). JSON reads infer MAPs (objects keyed by ids), and these are how a
+# MAP is taken apart into rows.
+map_values = sqlframe.base.functions.map_values
+map_entries = sqlframe.base.functions.map_entries

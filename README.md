@@ -236,12 +236,25 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   structs, arrays as arrays, fields sorted by name, and a field seen with conflicting types
   falling back to `string` (its JSON text). Inference streams the files, one record at a time,
   while they upload.
-- One deliberate difference from Spark: a nested subtree with more than `maxNestedFields`
+- **Objects keyed by ids become MAPs.** An object whose keys are data rather than field names
+  (ids or dates as keys, a different set in every document, as in many MongoDB exports) is
+  inferred as `map<string, ...>`, the way DuckDB's own `read_json` does: once more than
+  `mapInferenceThreshold` (default 200) distinct keys have been seen under it, and that is more
+  than twice what a single object had. Spark would make one struct field per key ever seen, which
+  grows with every document and makes inference quadratic. Objects that are just wide, with much
+  the same keys each time, stay structs. Everything else is inferred exactly as Spark does;
+  `.option("mapInferenceThreshold", None)` turns MAPs off. Take a MAP apart with `F.size()`,
+  `F.map_keys()`, `F.map_values()`, `F.map_entries()` and `F.explode()` of those, or look a key up
+  with `df["m"]["key"]` (example below).
+- Another deliberate difference from Spark: a nested subtree with more than `maxNestedFields`
   fields (default 1000, counted recursively) stays one `JSON` column rather than an enormous
   struct; query it with `get_json_object()`. `.option("maxNestedFields", None)` expands
   everything.
 - `.option("jsonDocument", True)` skips parsing: each document lands as text in a single `JSON`
   column, for data whose shape is too unstable to type.
+- A schema skips inference: `spark.read.schema(schema).json(path)` or `json(path, schema=...)`,
+  with a `StructType` (also from Spark's JSON form: `StructType.fromJson(json.load(f))`, for a
+  schema kept in a file) or a DDL string such as `"id STRING, attribute MAP<STRING, STRING>"`.
 - Also honored: `schema`, `header`, `sep`/`delimiter`, `multiLine`, `samplingRatio`,
   `filename`, `encoding`. Other options are ignored, with a warning; use
   `.option("serverSideRead", True)` to have the server read the path with DuckDB's own
@@ -250,6 +263,59 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   parallel instead.
 - A path the client can't see goes to the server as before (`read_csv(...)` on the server's
   file system), as do `s3://` and other remote URLs.
+
+Data keyed by ids, read into a MAP and taken apart into rows:
+
+```python
+import json
+
+from sqlframe_hardcharger import HardchargerSession
+from sqlframe_hardcharger import functions as F
+
+spark = (
+    HardchargerSession.builder.config("hardcharger.uri", "hardcharger://localhost")
+    .config("hardcharger.username", "hardcharger")
+    .config("hardcharger.password", "change-me")
+    .getOrCreate()
+)
+
+with open("forms.jsonl", "w") as f:
+    for n in range(3):
+        fields = {f"form{n}_field_{i}": {"name": f"field_{i % 4}", "value": str(i * n)} for i in range(300)}
+        f.write(json.dumps({"id": f"form{n}", "fields": fields}) + "\n")
+
+forms = spark.read.json("forms.jsonl")
+forms.printSchema()
+forms.select("id", F.size("fields").alias("fields")).orderBy("id").show()
+values = forms.select(F.explode(F.map_values("fields")).alias("v"))
+values.select(values["v"]["name"].alias("name")).groupBy("name").count().orderBy("name").show()
+```
+
+```text
+root
+ |-- fields: map<string, struct<`name`: string, `value`: string>> (nullable = true)
+ |    |-- key: string (nullable = true)
+ |    |-- value: struct<`name`: string, `value`: string> (nullable = true)
+ |    |    |-- name: string (nullable = true)
+ |    |    |-- value: string (nullable = true)
+ |-- id: string (nullable = true)
++-------+--------+
+|   id  | fields |
++-------+--------+
+| form0 |  300   |
+| form1 |  300   |
+| form2 |  300   |
++-------+--------+
++---------+-------+
+|   name  | count |
++---------+-------+
+| field_0 |  225  |
+| field_1 |  225  |
+| field_2 |  225  |
+| field_3 |  225  |
++---------+-------+
+```
+
 
 ## 🔭 OpenTelemetry
 
