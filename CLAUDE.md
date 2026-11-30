@@ -76,8 +76,9 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
 
 Version in `pyproject.toml` only; CHANGELOG in Keep-a-Changelog form. `release.yml` runs on `v*`
 tags: the full CI (`workflow_call`, `secrets: inherit`), then the sdist and wheel (refused while
-PyPI lacks the `adbc-driver-hardcharger` floor), Philip's approval (the `release` environment),
-PyPI through trusted publishing (the `pypi` environment, no token), and a GitHub Release with the
+PyPI lacks the `adbc-driver-hardcharger` floor), the `release` environment (it only limits which
+refs may deploy: no reviewer; the pushed tag plus the green gate is the go-ahead), PyPI through
+trusted publishing (the `pypi` environment, no token), and a GitHub Release with the
 tag's CHANGELOG section. After a release, check `https://pypi.org/pypi/sqlframe-hardcharger/json`.
 
 ## Code style

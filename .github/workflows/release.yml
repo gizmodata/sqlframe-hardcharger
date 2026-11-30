@@ -2,7 +2,8 @@ name: release
 
 # On a vX.Y.Z tag: the full CI on the tagged commit (ci.yml: the driver, lint and type checks,
 # unit tests, the live suites against a real hardcharger-server, the README examples), then the
-# sdist and wheel, Philip's approval (the `release` environment), PyPI through trusted publishing
+# sdist and wheel, the `release` environment (no reviewer: the pushed tag and the green gate above
+# are the go-ahead), PyPI through trusted publishing
 # (the `pypi` environment: no token, the workflow's OIDC identity), and a GitHub Release with the
 # tag's CHANGELOG section as its notes and the sdist and wheel attached.
 #
@@ -101,7 +102,8 @@ jobs:
           name: release-dist
           path: dist/
 
-  # Philip's go: the `release` environment requires his approval before anything is published.
+  # The `release` environment limits which refs may deploy; it has no required reviewer. A pushed
+  # v* tag whose full CI gate is green is the go-ahead to publish.
   approve:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
