@@ -25,6 +25,9 @@ _ATOMIC_TYPES: t.Dict[str, t.Callable[[], _base_types.DataType]] = {
     "int": _base_types.IntegerType,
     "smallint": _base_types.ShortType,
     "tinyint": _base_types.ByteType,
+    # PySpark writes "void" (NullType) for a column that was all NULL; Spark's readers take it as a
+    # string, and SQLFrame has no NullType.
+    "void": _base_types.StringType,
 }
 _DECIMAL = re.compile(r"decimal\(\s*(\d+)\s*,\s*(-?\d+)\s*\)")
 _WITH_LENGTH = re.compile(r"(char|varchar)\(\s*(\d+)\s*\)")
@@ -77,11 +80,14 @@ def _parse_struct_field_json_value(json_value: t.Dict[str, t.Any]) -> _base_type
 
 def _struct_type_from_json(cls: t.Any, json: t.Dict[str, t.Any]) -> _base_types.StructType:
     """Spark's ``StructType.fromJson()``: a schema from its JSON form, a dict
-    such as ``json.load()`` of a file holding ``df.schema.json()``."""
-    parsed = _parse_datatype_json_value(json)
-    if not isinstance(parsed, _base_types.StructType):
-        raise ValueError(f"Expected a struct schema (type 'struct'), got {json.get('type')!r}")
-    return parsed
+    such as ``json.load()`` of a file holding PySpark's ``df.schema.json()``. As in
+    PySpark, only ``"fields"`` is read: a top-level ``"type"`` may be missing."""
+    if "fields" not in json:
+        kind = json.get("type")
+        raise ValueError(
+            f"Expected a struct schema (with 'fields'), got {'type ' + repr(kind) if kind else 'no fields'}"
+        )
+    return _base_types.StructType(fields=[_parse_struct_field_json_value(field) for field in json["fields"]])
 
 
 def _struct_field_from_json(cls: t.Any, json: t.Dict[str, t.Any]) -> _base_types.StructField:

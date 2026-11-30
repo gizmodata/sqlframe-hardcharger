@@ -39,9 +39,14 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
   table; `CREATE TEMP TABLE ... AS SELECT from_json("json", '<structure>').*` expands them. Keep
   `from_json` (lenient); `CAST(json AS STRUCT(...))` errors on a missing key. JSON reads must
   stream, never accumulate documents.
-- JSON inference must stay linear in the number of documents: an object whose keys keep growing
-  folds to a MAP (`merge_types`, `mapInferenceThreshold`), so the running schema never grows per
-  document. With the threshold off it must equal PySpark's inferred schema field for field.
+- JSON inference must stay linear in the number of documents below the top level: an object
+  whose keys are data (over `mapInferenceThreshold` distinct, each in under 10% of the objects,
+  DuckDB's rule) folds to a MAP (`merge_types`, using the key counts each struct node carries).
+  One sparse or `{}` object must never fold a struct, and document order must not matter. With
+  the threshold off the schema must equal PySpark's (`""` is a null, `{}`-only fields drop).
+- `clientSideWrite` must never delete what it didn't make: overwrite replaces only folders of
+  regular Parquet part files, swaps via set-aside-and-restore, and every check runs before any
+  work. `saveAsTable(path=...)` checks the file write first and evaluates the DataFrame once.
 - In `session.sql()` strings, quote identifiers with backticks (the input dialect is Spark).
 
 ## Tests

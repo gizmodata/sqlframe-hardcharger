@@ -238,12 +238,14 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   while they upload.
 - **Objects keyed by ids become MAPs.** An object whose keys are data rather than field names
   (ids or dates as keys, a different set in every document, as in many MongoDB exports) is
-  inferred as `map<string, ...>`, the way DuckDB's own `read_json` does: once more than
-  `mapInferenceThreshold` (default 200) distinct keys have been seen under it, and that is more
-  than twice what a single object had. Spark would make one struct field per key ever seen, which
-  grows with every document and makes inference quadratic. Objects that are just wide, with much
-  the same keys each time, stay structs. Everything else is inferred exactly as Spark does;
-  `.option("mapInferenceThreshold", None)` turns MAPs off. Take a MAP apart with `F.size()`,
+  inferred as `map<string, ...>` by DuckDB's own rule for `read_json`: more than
+  `mapInferenceThreshold` (default 200) distinct keys under it, each appearing on average in fewer
+  than 10% of the objects seen there. Spark would make one struct field per key ever seen, which
+  grows with every document and makes inference quadratic. Objects whose keys recur stay structs,
+  however wide or sparsely filled, and one empty object changes nothing.
+  `.option("mapInferenceThreshold", None)` turns MAPs off, and then the schema is Spark's (checked
+  against PySpark 4.3 on a differential fuzz, empty strings and `{}` included: `""` infers as a
+  null, a field that is only ever `{}` is dropped). Take a MAP apart with `F.size()`,
   `F.map_keys()`, `F.map_values()`, `F.map_entries()` and `F.explode()` of those, or look a key up
   with `df["m"]["key"]` (example below).
 - Another deliberate difference from Spark: a nested subtree with more than `maxNestedFields`
@@ -280,13 +282,13 @@ spark = (
 )
 
 with open("forms.jsonl", "w") as f:
-    for n in range(3):
-        fields = {f"form{n}_field_{i}": {"name": f"field_{i % 4}", "value": str(i * n)} for i in range(300)}
+    for n in range(20):
+        fields = {f"form{n}_field_{i}": {"name": f"field_{i % 4}", "value": str(i * n)} for i in range(40)}
         f.write(json.dumps({"id": f"form{n}", "fields": fields}) + "\n")
 
 forms = spark.read.json("forms.jsonl")
 forms.printSchema()
-forms.select("id", F.size("fields").alias("fields")).orderBy("id").show()
+forms.select("id", F.size("fields").alias("fields")).orderBy("id").show(3)
 values = forms.select(F.explode(F.map_values("fields")).alias("v"))
 values.select(values["v"]["name"].alias("name")).groupBy("name").count().orderBy("name").show()
 ```
@@ -299,20 +301,20 @@ root
  |    |    |-- name: string (nullable = true)
  |    |    |-- value: string (nullable = true)
  |-- id: string (nullable = true)
-+-------+--------+
-|   id  | fields |
-+-------+--------+
-| form0 |  300   |
-| form1 |  300   |
-| form2 |  300   |
-+-------+--------+
++--------+--------+
+|   id   | fields |
++--------+--------+
+| form0  |   40   |
+| form1  |   40   |
+| form10 |   40   |
++--------+--------+
 +---------+-------+
 |   name  | count |
 +---------+-------+
-| field_0 |  225  |
-| field_1 |  225  |
-| field_2 |  225  |
-| field_3 |  225  |
+| field_0 |  200  |
+| field_1 |  200  |
+| field_2 |  200  |
+| field_3 |  200  |
 +---------+-------+
 ```
 
@@ -347,20 +349,28 @@ print(pq.read_table("sales_parquet").num_rows)
 3
 ```
 
-- Client memory stays bounded whatever the result's size: the server keeps the result as a
-  temporary table, and the client fetches it about 128 MB at a time, in order.
-- The files are written to a hidden folder next to `path` and moved into place only when
-  complete: a failed write leaves an existing `path` as it was.
-- Modes as in Spark: `error` (the default), `ignore`, `overwrite` and `append` (more part files in
-  the folder). `overwrite` refuses a folder holding files a Parquet write didn't make.
+- Client memory stays near 128 MB whatever the result's size: the server keeps the result as a
+  temporary table and adds up each row's size (as text), and the client fetches row ranges of
+  about 128 MB of that, in order. A single row larger than that comes on its own.
+- Everything is checked before anything runs. The files are written to a hidden folder and moved
+  into place at the end: an overwrite sets the old folder aside and puts it back if anything
+  fails, Ctrl-C included; an append moves all of its files in or none.
+- Modes as in Spark: `error` (the default; also `errorifexists`, `default`), `ignore`,
+  `overwrite` and `append` (more part files in the folder). `overwrite` replaces only a folder of
+  Parquet part files (`.DS_Store`, `_metadata` and the like are fine); it refuses a symbolic link
+  (give the folder it points to), a plain file, a sub-folder or any other file.
 - Options: `compression` (`snappy` by default, `zstd`, `gzip`, `lz4`, `brotli`, `none`) and
   `maxRecordsPerFile` (start a new part file after that many rows). Parquet only; `partitionBy`
-  isn't supported client-side, and URLs (`s3://...`) are refused (leave the option off and the
-  server writes them).
+  isn't supported client-side. `~` is your home folder and `file://...` a local path; other URLs
+  (`s3://...`, `dbfs:/...`) are refused (leave the option off and the server writes them).
+- Columns of types Parquet can't hold (`INTERVAL`, `UNION`) can't be written client-side; cast
+  them first.
 - `saveAsTable()` with a path writes the files too, as Spark does:
   `df.write.format("parquet").option("path", p).saveAsTable(t)` saves table `t` on the server
-  and writes the data to `p`, on the client with `clientSideWrite`, else on the server.
-  (SQLFrame used to ignore the format and path there and write no files.)
+  and writes the data to `p`, on the client with `clientSideWrite`, else on the server. The file
+  write is checked before the table changes, the DataFrame is evaluated once (table and files
+  hold the same rows), and `mode("ignore")` with an existing table writes nothing. (SQLFrame used
+  to ignore the format and path there and write no files.)
 
 ## 🔭 OpenTelemetry
 

@@ -37,7 +37,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "sqlframe>=4.11.1",
+    "sqlframe>=4.11.1,<4.12",  # this package overrides SQLFrame internals; raise the cap after testing the next minor (re-vendor its suite)
     "sqlglot>=30.35.0",
     "adbc-driver-hardcharger>=2.7.2",
     "pyarrow>=26.0.1",

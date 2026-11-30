@@ -72,6 +72,59 @@ def test_rejects_what_it_cannot_parse():
         StructType.fromJson({"type": "array", "elementType": "string"})
 
 
+def test_struct_without_a_type_key_like_pyspark():
+    # PySpark reads only "fields"; IQVIA's patientform_details_schema.json has no "type".
+    schema = StructType.fromJson({"fields": [{"name": "a", "type": "long", "nullable": True, "metadata": {}}]})
+    assert [field.dataType for field in schema] == [LongType()]
+
+
+def test_void_reads_as_string():
+    assert StructType.fromJson({"fields": [{"name": "x", "type": "void"}]}).fields[0].dataType == StringType()
+
+
+def test_recorded_pyspark_schema_json():
+    # Written by PySpark 4.3's df.schema.json() (long/integer/short/byte, containsNull, nested map).
+    recorded = {
+        "type": "struct",
+        "fields": [
+            {"name": "l", "type": "long", "nullable": False, "metadata": {}},
+            {"name": "i", "type": "integer", "nullable": True, "metadata": {}},
+            {"name": "s", "type": "short", "nullable": True, "metadata": {}},
+            {"name": "b", "type": "byte", "nullable": True, "metadata": {}},
+            {
+                "name": "arr",
+                "type": {"type": "array", "elementType": "long", "containsNull": True},
+                "nullable": True,
+                "metadata": {},
+            },
+            {
+                "name": "m",
+                "type": {
+                    "type": "map",
+                    "keyType": "string",
+                    "valueType": {
+                        "type": "struct",
+                        "fields": [{"name": "$oid", "type": "string", "nullable": True, "metadata": {}}],
+                    },
+                    "valueContainsNull": True,
+                },
+                "nullable": True,
+                "metadata": {},
+            },
+        ],
+    }
+    schema = StructType.fromJson(recorded)
+    assert [field.dataType.simpleString() for field in schema][:5] == [
+        "bigint",
+        "int",
+        "smallint",
+        "tinyint",
+        "array<bigint>",
+    ]
+    assert schema.fields[0].nullable is False
+    assert schema.fields[5].dataType.valueType.fields[0].name == "$oid"
+
+
 def test_isinstance_still_holds_for_sqlframe_schemas():
     import sqlframe.base.types as base
 

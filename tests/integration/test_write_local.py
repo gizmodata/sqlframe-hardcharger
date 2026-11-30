@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 
 import pyarrow.parquet as pa_parquet
 import pytest
@@ -38,7 +39,7 @@ class TestClientSideParquetWrite:
     def test_nested_and_map_columns_round_trip(self, session, tmp_path):
         source = tmp_path / "forms.jsonl"
         with open(source, "w") as f:
-            for n in range(3):
+            for n in range(20):  # keys each in 1 of 20 objects: below DuckDB's 10% appearance rule
                 attribute = {f"form{n}_{i}": {"name": f"a{i}", "value": str(i)} for i in range(250)}
                 f.write(json.dumps(obj={"n": n, "meta": {"_oid": f"id{n}"}, "attribute": attribute}) + "\n")
         df = session.read.json(str(source))
@@ -59,7 +60,10 @@ class TestClientSideParquetWrite:
         numbers.write.option("clientSideWrite", True).option("maxRecordsPerFile", 3).parquet(str(out))
 
         parts = _part_files(folder=out)
-        assert [part[:10] for part in parts] == ["part-00000", "part-00001", "part-00002", "part-00003"]
+        # As Spark names them: one task (part-00000), the file counter cNNN rolling.
+        assert [re.sub(r"-[0-9a-f-]{36}-", "-<id>-", part) for part in parts] == [
+            f"part-00000-<id>-c{counter:03d}.snappy.parquet" for counter in range(4)
+        ]
         assert [pa_parquet.read_metadata(where=str(out / part)).num_rows for part in parts] == [3, 3, 3, 1]
         assert _read_back(folder=out) == [{"n": n, "s": f"v{n}"} for n in range(10)]
 
@@ -172,35 +176,56 @@ class TestSaveAsTableWithPath:
         assert os.listdir(tmp_path) == []
 
 
+def _count_page_fetches(session, monkeypatch):
+    """Record the rows of every page the client-side writer fetches."""
+    fetched = []
+    cursor_class = type(session._conn.cursor())
+    fetch = cursor_class.fetch_arrow_table
+
+    def counting_fetch(cursor):
+        table = fetch(cursor)
+        if table.num_rows:
+            fetched.append((table.num_rows, table.nbytes))
+        return table
+
+    monkeypatch.setattr(target=cursor_class, name="fetch_arrow_table", value=counting_fetch)
+    return fetched
+
+
 def test_client_side_write_fetches_in_pages_and_keeps_order(session, tmp_path, monkeypatch):
     """The server sends results in batches of up to 122,880 rows whatever their size; the writer
     fetches rowid ranges of about _CLIENT_WRITE_PAGE_BYTES instead, so wide rows stay bounded."""
     from sqlframe_hardcharger import readwriter
 
-    fetched = []
     monkeypatch.setattr(target=readwriter, name="_CLIENT_WRITE_PAGE_BYTES", value=4096)
-    monkeypatch.setattr(target=readwriter, name="_CLIENT_WRITE_FIRST_PAGE_ROWS", value=7)
-    original = readwriter.HardchargerDataFrameWriter._write_client_side
-
-    def spy(self, **kwargs):
-        cursor_class = type(session._conn.cursor())
-        fetch = cursor_class.fetch_arrow_table
-
-        def counting_fetch(cursor):
-            table = fetch(cursor)
-            fetched.append(table.num_rows)
-            return table
-
-        monkeypatch.setattr(target=cursor_class, name="fetch_arrow_table", value=counting_fetch)
-        return original(self, **kwargs)
-
-    monkeypatch.setattr(target=readwriter.HardchargerDataFrameWriter, name="_write_client_side", value=spy)
+    fetched = _count_page_fetches(session=session, monkeypatch=monkeypatch)
     df = session.createDataFrame(data=[(n, "x" * 50) for n in range(500)], schema=["n", "pad"])
     out = tmp_path / "out"
 
     df.orderBy(F.col("n").desc()).write.option("clientSideWrite", True).parquet(str(out))
 
-    assert fetched[0] == 7 and len(fetched) > 5
-    assert sum(fetched) == 500
+    assert len(fetched) > 5
+    assert sum(rows for rows, _ in fetched) == 500
     written = pa_parquet.read_table(source=str(out)).column("n").to_pylist()
     assert written == list(range(499, -1, -1))  # every row, in the DataFrame's order
+
+
+def test_pages_stay_bounded_when_rows_grow(session, tmp_path, monkeypatch):
+    """Small rows first, then 10 KB rows: page sizes come from the server's running total of
+    each row's size, not from the previous page, so no page holds far more than the budget."""
+    from sqlframe_hardcharger import readwriter
+
+    budget = 256 * 1024
+    monkeypatch.setattr(target=readwriter, name="_CLIENT_WRITE_PAGE_BYTES", value=budget)
+    fetched = _count_page_fetches(session=session, monkeypatch=monkeypatch)
+    session._cur.execute(
+        "CREATE OR REPLACE TEMP TABLE growing AS SELECT r AS n, CASE WHEN r < 5000 THEN 'x' ELSE repeat('y', 10000) END AS pad "
+        "FROM range(5200) AS t(r) ORDER BY r"
+    )
+    out = tmp_path / "out"
+
+    session.table("growing").orderBy("n").write.option("clientSideWrite", True).parquet(str(out))
+
+    assert sum(rows for rows, _ in fetched) == 5200
+    assert max(nbytes for _, nbytes in fetched) < 3 * budget
+    assert pa_parquet.read_table(source=str(out)).column("n").to_pylist() == list(range(5200))

@@ -466,7 +466,7 @@ def test_qualified_table_first_then_local_json_read(fresh_session, tmp_path):
     assert [(row.id, row.name) for row in df.collect()] == [(1, "Alice")]
 
 
-def _write_id_keyed_forms(path, forms=6, keys=40):
+def _write_id_keyed_forms(path, forms=20, keys=40):
     """JSONL like IQVIA's patient forms: `attribute` is keyed by ids unique to each document."""
     with open(path, "w") as f:
         for n in range(forms):
@@ -502,8 +502,8 @@ class TestReadJsonMaps:
             .orderBy("form_id")
             .collect()
         )
-        assert [(row.form_id, row.n) for row in rows] == [(f"form{n}", 40) for n in range(6)]
-        assert [row.v for row in rows] == [None, None, "7", None, None, None]
+        assert sorted((row.form_id, row.n) for row in rows) == sorted((f"form{n}", 40) for n in range(20))
+        assert {row.form_id: row.v for row in rows if row.v is not None} == {"form2": "7"}
 
     def test_map_entries_unnest_to_rows(self, session, tmp_path):
         f = tmp_path / "forms.jsonl"
@@ -517,8 +517,8 @@ class TestReadJsonMaps:
         by_name = named.groupBy("name").count().orderBy("name").collect()
         keys = df.select(F.explode(F.map_keys(df["form_details"]["attribute"])).alias("key"))
 
-        assert [(row.name, row["count"]) for row in by_name] == [(f"attribute_{i}", 48) for i in range(5)]
-        assert keys.where(keys["key"] == "form5_attribute_39").count() == 1
+        assert [(row.name, row["count"]) for row in by_name] == [(f"attribute_{i}", 160) for i in range(5)]
+        assert keys.where(keys["key"] == "form19_attribute_39").count() == 1
         entries = df.select(F.explode(F.map_entries(df["form_details"]["attribute"])).alias("entry"))
         entry = entries.where(entries["entry"]["key"] == "form3_attribute_12").collect()[0].entry
         assert (entry["key"], entry["value"]["textvalue"]) == ("form3_attribute_12", "12")
@@ -580,3 +580,37 @@ class TestReadJsonMaps:
         assert session.read.schema("id BIGINT").json(str(f), schema="name STRING").columns == ["name"]
         with pytest.raises(TypeError, match="StructType or string"):
             session.read.schema(1)
+
+
+class TestReaderSchemaNames:
+    """A StructType schema keeps every nested field, whatever its name (MongoDB's $oid, JSON-LD's
+    @type, hyphens, spaces, reserved words), in a struct and inside a MAP value."""
+
+    NAMES = ["$oid", "@type", "a-b", "a.b", "text value", "select", "#text"]
+
+    def test_every_declared_field_comes_back(self, session, tmp_path):
+        from sqlframe_hardcharger.types import MapType, StringType, StructField, StructType
+
+        inner = StructType(fields=[StructField(name=name, dataType=StringType()) for name in self.NAMES])
+        schema = StructType(
+            fields=[
+                StructField(name="o", dataType=inner),
+                StructField(name="m", dataType=MapType(keyType=StringType(), valueType=inner)),
+            ]
+        )
+        values = {name: f"v{i}" for i, name in enumerate(self.NAMES)}
+        f = tmp_path / "names.jsonl"
+        f.write_text(data=json.dumps(obj={"o": values, "m": {"k": values}}) + "\n")
+
+        row = session.read.schema(schema).json(str(f)).collect()[0]
+
+        assert {name: row.o[name] for name in self.NAMES} == values
+        assert {name: row.m["k"][name] for name in self.NAMES} == values
+
+    def test_an_empty_schema_is_refused_not_inferred(self, session, tmp_path):
+        from sqlframe_hardcharger.types import StructType
+
+        f = tmp_path / "a.jsonl"
+        f.write_text(data='{"a": 1}\n')
+        with pytest.raises(ValueError, match="no fields"):
+            session.read.schema(StructType()).json(str(f))

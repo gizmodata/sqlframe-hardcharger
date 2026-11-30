@@ -44,7 +44,7 @@ env:
 jobs:
   driver:
     name: adbc-driver-hardcharger wheel
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -62,7 +62,7 @@ jobs:
   lint:
     name: ruff and mypy
     needs: driver
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -92,7 +92,7 @@ jobs:
   unit:
     name: unit tests (Python ${{ matrix.python }})
     needs: driver
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
@@ -117,7 +117,7 @@ jobs:
   live:
     name: live tests (Python ${{ matrix.python }}, ${{ matrix.resolution }} dependencies)
     needs: driver
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
@@ -149,6 +149,22 @@ jobs:
           uv pip install --python .venv/bin/python --resolution "${{ matrix.resolution }}" \
             dist-driver/*.whl -e ".[dev]"
           uv pip list --python .venv/bin/python | grep -E -i '^(sqlframe|sqlglot|pyarrow|adbc|pandas|pytest) '
+      # The floors are only true if this job really installed them: fail on any that resolved higher.
+      - name: Every dependency at its floor
+        if: matrix.resolution == 'lowest-direct'
+        run: |
+          .venv/bin/python - <<'EOF'
+          import importlib.metadata, re, sys, tomllib
+          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
+          wrong = []
+          for requirement in project["dependencies"] + project["optional-dependencies"]["dev"]:
+              name, floor = re.match(r"([A-Za-z0-9_.-]+)>=([^,;\s]+)", requirement).groups()
+              installed = importlib.metadata.version(name)
+              print(f"{name}: floor {floor}, installed {installed}")
+              if installed != floor:
+                  wrong.append(name)
+          sys.exit(f"not at their floors: {wrong}" if wrong else 0)
+          EOF
       # Unit tests too, so the lowest-dependency run covers them.
       - name: Tests (unit, integration, SQLFrame engine suite)
         run: .venv/bin/python -m pytest -n 4
@@ -156,7 +172,7 @@ jobs:
   readme:
     name: README examples
     needs: driver
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -181,7 +197,7 @@ jobs:
   build:
     name: sdist and wheel
     needs: [lint, unit, live, readme]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.0

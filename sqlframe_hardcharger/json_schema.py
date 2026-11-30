@@ -60,10 +60,12 @@ from sqlglot import exp
 #                                   which canonicalizes to StringType)
 #   "BIGINT" | "DOUBLE" | "BOOLEAN" | "VARCHAR" | "JSON"
 #   ("array", elem)              -> Spark ArrayType
-#   ("struct", {name: type...})  -> Spark StructType
+#   ("struct", {name: type...})  -> Spark StructType. While inferring, a third element
+#                                   (objects, {name: occurrences}, total occurrences)
+#                                   counts how often each key appeared, for the MAP rule.
 #   ("map", value_type)          -> Spark MapType(StringType, value_type): an object whose
 #                                   keys are data (see map_inference_threshold)
-InferredType = t.Union[None, str, t.Tuple[str, t.Any]]
+InferredType = t.Union[None, str, t.Tuple[t.Any, ...]]
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -73,9 +75,14 @@ _INT64_MAX = 2**63 - 1
 DEFAULT_MAX_NESTED_FIELDS = 1000
 
 #: Default map inference threshold (DuckDB read_json's own default): an object
-#: whose distinct keys across documents exceed this, and more than double the
-#: newest single object's, is inferred as MAP(VARCHAR, value) instead of a struct.
+#: with more than this many distinct keys across documents, whose keys each
+#: appear in fewer than FIELD_APPEARANCE_THRESHOLD of the objects on average, is
+#: inferred as MAP(VARCHAR, value) instead of a struct.
 DEFAULT_MAP_INFERENCE_THRESHOLD = 200
+
+#: DuckDB read_json's field_appearance_threshold: below this average share of
+#: objects a key appears in, the keys are data (ids, dates), not field names.
+FIELD_APPEARANCE_THRESHOLD = 0.1
 
 
 def _kind(inferred: InferredType) -> t.Optional[str]:
@@ -100,7 +107,10 @@ def infer_value_type(value: t.Any, map_threshold: t.Optional[int] = DEFAULT_MAP_
     if isinstance(value, float):
         return "DOUBLE"
     if isinstance(value, str):
-        return "VARCHAR"
+        # Spark infers a zero-length string as NullType ("JSON generators that do not
+        # distinguish between the two"), so "" never conflicts with a typed field; from_json
+        # reads it as NULL there.
+        return "VARCHAR" if value else None
     if isinstance(value, list):
         element: InferredType = None
         for item in value:
@@ -111,11 +121,17 @@ def infer_value_type(value: t.Any, map_threshold: t.Optional[int] = DEFAULT_MAP_
             )
         return ("array", element)
     if isinstance(value, dict):
-        return (
-            "struct",
-            {key: infer_value_type(value=item, map_threshold=map_threshold) for key, item in value.items()},
-        )
+        fields = {key: infer_value_type(value=item, map_threshold=map_threshold) for key, item in value.items()}
+        return ("struct", fields, (1, dict.fromkeys(fields, 1), len(fields)))
     raise TypeError(f"Unsupported JSON value type: {type(value).__name__}")
+
+
+def _struct_stats(node: t.Any) -> t.Tuple[int, t.Dict[str, int], int]:
+    """(objects seen, {key: objects it appeared in}, total appearances) of a struct node; a
+    struct built without them (by hand, in tests) counts as one object."""
+    if len(node) > 2:
+        return node[2]
+    return 1, dict.fromkeys(node[1], 1), len(node[1])
 
 
 def _fold_to_map(
@@ -149,13 +165,28 @@ def merge_types(
     left_kind = _kind(left)
     right_kind = _kind(right)
     if left_kind == "struct" and right_kind == "struct":
+        left_fields = t.cast(t.Tuple[str, t.Dict[str, InferredType]], left)[1]
         right_fields = t.cast(t.Tuple[str, t.Dict[str, InferredType]], right)[1]
-        merged = dict(t.cast(t.Tuple[str, t.Dict[str, InferredType]], left)[1])
+        merged = dict(left_fields)
         for name, right_type in right_fields.items():
             merged[name] = merge_types(left=merged.get(name), right=right_type, map_threshold=map_threshold)
-        if map_threshold is not None and len(merged) > map_threshold and len(merged) > 2 * len(right_fields):
+        left_objects, left_counts, left_total = _struct_stats(node=left)
+        right_objects, right_counts, right_total = _struct_stats(node=right)
+        counts = dict(left_counts)
+        for name, count in right_counts.items():
+            counts[name] = counts.get(name, 0) + count
+        objects = left_objects + right_objects
+        total = left_total + right_total
+        # DuckDB's rule: many keys, each in few of the objects seen here (ids or dates as keys).
+        # Judged on every object seen at this position, so one sparse or empty object can't fold
+        # a wide struct whose keys recur, and the order of the documents doesn't matter.
+        if (
+            map_threshold is not None
+            and len(merged) > map_threshold
+            and total < FIELD_APPEARANCE_THRESHOLD * len(merged) * objects
+        ):
             return _fold_to_map(value_type=None, fields=merged.values(), map_threshold=map_threshold)
-        return ("struct", merged)
+        return ("struct", merged, (objects, counts, total))
     if left_kind == "map" and right_kind == "map":
         return (
             "map",
@@ -228,7 +259,24 @@ def to_from_json_structure(inferred: InferredType) -> t.Any:
         # from_json's structure has no MAP form of its own; a DuckDB type name
         # anywhere in the structure is taken as is.
         return to_duckdb_type(inferred)
-    return {name: to_from_json_structure(inferred[1][name]) for name in sorted(inferred[1])}
+    # Spark drops a field whose type has no fields left (only {} seen, or arrays of those):
+    # DuckDB's from_json refuses an empty object in the structure, and there's nothing to read.
+    return {
+        name: to_from_json_structure(inferred[1][name])
+        for name in sorted(inferred[1])
+        if not _is_empty_struct(inferred=inferred[1][name])
+    }
+
+
+def _is_empty_struct(inferred: InferredType) -> bool:
+    """A struct with no fields that would survive (Spark's canonicalizeType returns None)."""
+    if not isinstance(inferred, tuple):
+        return False
+    if inferred[0] == "array":
+        return _is_empty_struct(inferred=inferred[1])
+    if inferred[0] == "struct":
+        return all(_is_empty_struct(inferred=child) for child in inferred[1].values())
+    return False
 
 
 def _quote_identifier(name: str) -> str:
@@ -255,9 +303,13 @@ def to_duckdb_type(inferred: InferredType) -> str:
 
 
 def datatype_to_from_json_structure(data_type: exp.DataType) -> t.Any:
-    """Convert a sqlglot DataType (from a user-supplied schema) to a
-    ``from_json`` structure, preserving the user's field order."""
+    """Convert a sqlglot DataType (from a DDL-string schema) to a ``from_json``
+    structure, preserving the user's field order. Field names are used as parsed
+    (a DDL string quotes odd ones with backticks), and quoted wherever they end up
+    inside a DuckDB type name (MAP values)."""
     if data_type.this == exp.DataType.Type.STRUCT:
+        if not data_type.expressions:
+            raise ValueError(f"Schema has a struct with no fields: {data_type.sql(dialect='spark')}")
         structure: t.Dict[str, t.Any] = {}
         for column_def in data_type.expressions:
             structure[column_def.this.name] = datatype_to_from_json_structure(column_def.args["kind"])
@@ -265,7 +317,68 @@ def datatype_to_from_json_structure(data_type: exp.DataType) -> t.Any:
     if data_type.this in (exp.DataType.Type.ARRAY, exp.DataType.Type.LIST):
         (element,) = data_type.expressions
         return [datatype_to_from_json_structure(element)]
+    return _sqlglot_type_to_duckdb(data_type=data_type)
+
+
+def _sqlglot_type_to_duckdb(data_type: exp.DataType) -> str:
+    """A DuckDB type name for a parsed type, with struct field names quoted
+    (sqlglot writes them bare, which DuckDB misreads for ``$oid``, ``a-b``, ...)."""
+    if data_type.this == exp.DataType.Type.STRUCT:
+        if not data_type.expressions:
+            raise ValueError(f"Schema has a struct with no fields: {data_type.sql(dialect='spark')}")
+        fields = ", ".join(
+            f"{_quote_identifier(column_def.this.name)} {_sqlglot_type_to_duckdb(data_type=column_def.args['kind'])}"
+            for column_def in data_type.expressions
+        )
+        return f"STRUCT({fields})"
+    if data_type.this in (exp.DataType.Type.ARRAY, exp.DataType.Type.LIST):
+        (element,) = data_type.expressions
+        return f"{_sqlglot_type_to_duckdb(data_type=element)}[]"
+    if data_type.this == exp.DataType.Type.MAP:
+        key, value = data_type.expressions
+        return f"MAP({_sqlglot_type_to_duckdb(data_type=key)}, {_sqlglot_type_to_duckdb(data_type=value)})"
     return data_type.sql(dialect="duckdb")
+
+
+def spark_type_to_from_json_structure(data_type: t.Any) -> t.Any:
+    """Convert a SQLFrame/PySpark-style type object (``StructType``, ``ArrayType``,
+    ``MapType``, atomic types) to a ``from_json`` structure, preserving field order.
+
+    The type objects are walked directly: flattening them to Spark's
+    ``simpleString()`` and parsing that again loses every field name that isn't a
+    plain identifier (``$oid``, ``@type``, ``a-b``, ``text value``, reserved words)."""
+    from sqlframe.base import types as spark_types
+
+    if isinstance(data_type, spark_types.StructType):
+        if not data_type.fields:
+            raise ValueError("Schema has a struct with no fields")
+        return {field.name: spark_type_to_from_json_structure(data_type=field.dataType) for field in data_type.fields}
+    if isinstance(data_type, spark_types.ArrayType):
+        return [spark_type_to_from_json_structure(data_type=data_type.elementType)]
+    return spark_type_to_duckdb(data_type=data_type)
+
+
+def spark_type_to_duckdb(data_type: t.Any) -> str:
+    """The DuckDB type name for a SQLFrame/PySpark-style type object, struct field
+    names quoted. Atomic types map as the Spark dialect maps their names."""
+    from sqlframe.base import types as spark_types
+
+    if isinstance(data_type, spark_types.StructType):
+        if not data_type.fields:
+            raise ValueError("Schema has a struct with no fields")
+        fields = ", ".join(
+            f"{_quote_identifier(field.name)} {spark_type_to_duckdb(data_type=field.dataType)}"
+            for field in data_type.fields
+        )
+        return f"STRUCT({fields})"
+    if isinstance(data_type, spark_types.ArrayType):
+        return f"{spark_type_to_duckdb(data_type=data_type.elementType)}[]"
+    if isinstance(data_type, spark_types.MapType):
+        return (
+            f"MAP({spark_type_to_duckdb(data_type=data_type.keyType)}, "
+            f"{spark_type_to_duckdb(data_type=data_type.valueType)})"
+        )
+    return exp.DataType.build(data_type.simpleString(), dialect="spark").sql(dialect="duckdb")
 
 
 def structure_to_sql_literal(structure: t.Any) -> str:
@@ -357,8 +470,8 @@ class JsonSchemaInferrer:
         return to_from_json_structure(budgeted)
 
     def map_fields(self) -> t.List[str]:
-        """Dotted paths of the objects inferred as MAPs (``[]`` marks an
-        array element), for logging."""
+        """Dotted paths of the objects inferred as MAPs that stay MAPs after the
+        nesting budget (``[]`` marks an array element), for logging."""
         paths: t.List[str] = []
 
         def _walk(node: InferredType, path: str) -> None:
@@ -373,7 +486,7 @@ class JsonSchemaInferrer:
                 for name, child in node[1].items():
                     _walk(child, f"{path}.{name}" if path else name)
 
-        _walk(self._schema, "")
+        _walk(apply_nesting_budget(inferred=self._schema, max_nested_fields=self.max_nested_fields), "")
         return paths
 
     def collapsed_fields(self) -> t.List[str]:
@@ -383,7 +496,7 @@ class JsonSchemaInferrer:
 
         def _walk(original: InferredType, budgeted: t.Any, path: str) -> None:
             if isinstance(original, tuple):
-                if budgeted == "JSON" and original[0] in ("struct", "array"):
+                if budgeted == "JSON" and original[0] in ("struct", "array", "map"):
                     collapsed.append(path)
                     return
                 if original[0] == "array" and isinstance(budgeted, list):

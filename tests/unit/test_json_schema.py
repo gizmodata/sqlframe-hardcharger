@@ -41,7 +41,16 @@ class TestInferValueType:
         ],
     )
     def test_scalars_and_containers(self, value, expected):
-        assert infer_value_type(value) == expected
+        inferred = infer_value_type(value=value)
+        # A struct also carries its key statistics (for MAP inference) as a third element.
+        assert (inferred[:2] if isinstance(inferred, tuple) else inferred) == expected
+
+    def test_struct_counts_its_keys(self):
+        assert infer_value_type(value={"a": 1, "b": "x"})[2] == (1, {"a": 1, "b": 1}, 2)
+
+    def test_empty_string_is_null_like_spark(self):
+        assert infer_value_type(value="") is None
+        assert merge_types(left=infer_value_type(value=""), right="BIGINT") == "BIGINT"
 
 
 class TestMergeTypes:
@@ -63,7 +72,8 @@ class TestMergeTypes:
             ("struct", {"a": "BIGINT", "n": ("struct", {"x": "VARCHAR"})}),
             ("struct", {"b": "BOOLEAN", "n": ("struct", {"y": "DOUBLE"})}),
         )
-        assert merged == ("struct", {"a": "BIGINT", "n": ("struct", {"x": "VARCHAR", "y": "DOUBLE"}), "b": "BOOLEAN"})
+        assert merged[:2] == ("struct", {"a": "BIGINT", "n": merged[1]["n"], "b": "BOOLEAN"})
+        assert merged[1]["n"][:2] == ("struct", {"x": "VARCHAR", "y": "DOUBLE"})
 
     def test_array_elements_merge(self):
         assert merge_types(("array", "BIGINT"), ("array", None)) == ("array", "BIGINT")
@@ -168,7 +178,7 @@ def id_keyed_document(form_id, keys=90):
 
 class TestMapInference:
     def test_keys_that_differ_per_document_become_a_map(self):
-        inferrer = infer(*(id_keyed_document(form_id=f"f{n}") for n in range(5)))
+        inferrer = infer(*(id_keyed_document(form_id=f"f{n}") for n in range(20)))
         assert inferrer.structure() == {
             "_id": {"_oid": "VARCHAR"},
             "details": {
@@ -213,7 +223,7 @@ class TestMapInference:
         assert inferrer.map_fields() == []
 
     def test_map_values_merge_like_spark_fields(self):
-        docs = [{"m": {f"a{n}_{i}": {"x": 1} for i in range(10)}} for n in range(5)]
+        docs = [{"m": {f"a{n}_{i}": {"x": 1} for i in range(10)}} for n in range(20)]
         docs.append({"m": {"late": {"x": 1.5, "y": "s"}}})
         inferrer = infer(*docs, map_inference_threshold=15)
         assert inferrer.structure() == {"m": 'MAP(VARCHAR, STRUCT("x" DOUBLE, "y" VARCHAR))'}
@@ -221,7 +231,7 @@ class TestMapInference:
         assert conflicting.structure() == {"m": "MAP(VARCHAR, VARCHAR)"}
 
     def test_maps_inside_arrays(self):
-        docs = [{"rows": [{"cells": {f"r{n}_{i}": i for i in range(30)}}]} for n in range(5)]
+        docs = [{"rows": [{"cells": {f"r{n}_{i}": i for i in range(30)}}]} for n in range(20)]
         inferrer = infer(*docs, map_inference_threshold=40)
         assert inferrer.structure() == {"rows": [{"cells": "MAP(VARCHAR, BIGINT)"}]}
         assert inferrer.map_fields() == ["rows[].cells"]
@@ -239,6 +249,39 @@ class TestMapInference:
             {"m": "JSON", "n": ("map", "BIGINT")},
         )
 
+    def test_id_keys_need_evidence_before_folding(self):
+        # Keys in 1 of 5 objects (20%) are still above DuckDB's 10% appearance threshold.
+        assert infer(*(id_keyed_document(form_id=f"f{n}") for n in range(5))).map_fields() == []
+        assert infer(*(id_keyed_document(form_id=f"f{n}") for n in range(11))).map_fields() == ["details.attribute"]
+
+    @pytest.mark.parametrize("odd_one", [{}, {"field_7": 1}], ids=["empty", "sparse"])
+    def test_one_odd_object_never_folds_a_wide_struct(self, odd_one):
+        wide = {f"field_{i}": i for i in range(300)}
+        docs = [{"id": n, "wide": wide} for n in range(50)]
+        for ordered in (docs + [{"id": 99, "wide": odd_one}], [{"id": 99, "wide": odd_one}] + docs):
+            inferrer = infer(*ordered)
+            assert inferrer.map_fields() == []
+            assert len(inferrer.structure()["wide"]) == 300
+
+    def test_sparse_record_with_a_fixed_vocabulary_stays_a_struct(self):
+        import random
+
+        rng = random.Random(7)
+        docs = [{"o": {f"k{i}": 1 for i in rng.sample(range(450), 200)}} for _ in range(60)]
+        assert infer(*docs).map_fields() == []
+
+    def test_schema_does_not_depend_on_document_order(self):
+        import random
+
+        rng = random.Random(3)
+        docs = [id_keyed_document(form_id=f"f{n}") for n in range(30)] + [
+            {"_id": {"_oid": "x"}, "details": {"attribute": {}, "code": "c"}}
+        ]
+        expected = infer(*docs).structure()
+        for _ in range(5):
+            rng.shuffle(docs)
+            assert infer(*docs).structure() == expected
+
     def test_invalid_threshold(self):
         with pytest.raises(ValueError, match="mapInferenceThreshold"):
             JsonSchemaInferrer(map_inference_threshold=0)
@@ -252,3 +295,16 @@ class TestToDuckDBType:
             to_duckdb_type(("struct", {"b": "VARCHAR", 'we"ird name': ("array", None), "a": ("struct", {})}))
             == 'STRUCT("a" JSON, "b" VARCHAR, "we""ird name" VARCHAR[])'
         )
+
+
+class TestEmptyValuesLikeSpark:
+    def test_empty_string_does_not_turn_a_typed_field_into_text(self):
+        inferrer = infer({"qty": 5, "addr": {"city": "x"}, "v": [1, 3]}, {"qty": "", "addr": "", "v": ["", 2]})
+        assert inferrer.structure() == {"addr": {"city": "VARCHAR"}, "qty": "BIGINT", "v": ["BIGINT"]}
+
+    def test_only_empty_string_is_a_string(self):
+        assert infer({"s": ""}, {"s": None}).structure() == {"s": "VARCHAR"}
+
+    def test_fields_only_ever_empty_objects_are_dropped(self):
+        inferrer = infer({"id": 1, "meta": {}, "a": {"b": {}, "c": 1}, "arr": [{}]}, {"id": 2, "meta": {}})
+        assert inferrer.structure() == {"a": {"c": "BIGINT"}, "id": "BIGINT"}
