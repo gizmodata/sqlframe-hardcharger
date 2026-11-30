@@ -122,11 +122,19 @@ def infer_value_type(value: t.Any, map_threshold: t.Optional[int] = DEFAULT_MAP_
         return ("array", element)
     if isinstance(value, dict):
         fields = {key: infer_value_type(value=item, map_threshold=map_threshold) for key, item in value.items()}
-        if _should_fold(fields=fields, objects=1, total=len(fields), map_threshold=map_threshold):
-            return _fold_to_map(value_type=None, fields=fields.values(), map_threshold=map_threshold)
         # An empty object isn't counted: it says nothing about which keys recur (Spark ignores it).
         return ("struct", fields, (1 if fields else 0, len(fields)))
     raise TypeError(f"Unsupported JSON value type: {type(value).__name__}")
+
+
+#: Below this average share of objects a key appears in, keys whose values agree are taken as
+#: data too (decided on the finished schema): in id-keyed data each key is in about one object,
+#: in a record every key is in nearly every object, so a wide record stays a struct as in Spark.
+RECORD_APPEARANCE_THRESHOLD = 0.5
+
+
+class _Conflict(Exception):
+    """Two value types that only merge by Spark's fallback to a string."""
 
 
 def _shape(inferred: InferredType) -> t.Any:
@@ -138,23 +146,77 @@ def _shape(inferred: InferredType) -> t.Any:
     return (inferred[0], _shape(inferred[1]))
 
 
+def _merge_shapes(left: t.Any, right: t.Any) -> t.Any:
+    """Merge two shapes (see :func:`_shape`) without a conflict, or raise :class:`_Conflict`:
+    nulls merge with anything, integers with floats, structs with the same field names field by
+    field, arrays and MAPs by their element and value types. Nothing is changed in place."""
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if left == right:
+        return left
+    if not isinstance(left, tuple) or not isinstance(right, tuple):
+        if {left, right} == {"BIGINT", "DOUBLE"}:
+            return "DOUBLE"
+        raise _Conflict
+    if left[0] != right[0]:
+        raise _Conflict
+    if left[0] == "struct":
+        left_fields, right_fields = dict(left[1]), dict(right[1])
+        if left_fields.keys() != right_fields.keys():
+            raise _Conflict
+        return ("struct", tuple(sorted((k, _merge_shapes(left_fields[k], right_fields[k])) for k in left_fields)))
+    return (left[0], _merge_shapes(left[1], right[1]))
+
+
 def _value_types_agree(fields: t.Iterable[InferredType]) -> bool:
-    """DuckDB's "similar types" condition for a MAP: every value has the same type (structs with
-    the same fields and types, or one scalar type), integers and floats counting as one."""
-    shapes = {_shape(child) for child in fields if child is not None}
-    return len(shapes) <= 1 or shapes <= {"BIGINT", "DOUBLE"}
+    """DuckDB's "similar types" condition for a MAP: all the values merge into one type without a
+    conflict (nulls, "" and integers next to floats agree; structs need the same field names)."""
+    merged: t.Any = None
+    try:
+        for child in fields:
+            merged = _merge_shapes(left=merged, right=_shape(child))
+    except _Conflict:
+        return False
+    return True
 
 
 def _should_fold(fields: t.Dict[str, InferredType], objects: int, total: int, map_threshold: t.Optional[int]) -> bool:
-    """DuckDB read_json's rule for inferring a MAP instead of a struct: more than
-    ``map_threshold`` distinct keys, and either the values all have one type (any number of
-    objects, one included) or each key appears in fewer than FIELD_APPEARANCE_THRESHOLD of the
-    objects on average (the keys are data: ids, dates)."""
+    """The part of DuckDB read_json's MAP rule that is decided while inferring, and bounds the
+    running schema: more than ``map_threshold`` distinct keys, each appearing on average in fewer
+    than FIELD_APPEARANCE_THRESHOLD of the (non-empty) objects (the keys are data: ids, dates).
+    The other part, values that all agree, is decided once on the finished schema
+    (:func:`finalize_maps`), so no single object can trigger it."""
     if map_threshold is None or len(fields) <= map_threshold:
         return False
-    if total < FIELD_APPEARANCE_THRESHOLD * len(fields) * objects:
-        return True
-    return _value_types_agree(fields=fields.values())
+    return total < FIELD_APPEARANCE_THRESHOLD * len(fields) * objects
+
+
+def finalize_maps(inferred: InferredType, map_threshold: t.Optional[int]) -> InferredType:
+    """The finished schema with DuckDB's second MAP path applied, below the top level: a struct
+    with more than ``map_threshold`` keys whose values all agree (:func:`_value_types_agree`)
+    becomes a MAP if it was seen once, or if its keys appear in fewer than
+    RECORD_APPEARANCE_THRESHOLD of the objects on average. A wide record (its keys in nearly
+    every object) stays a struct, as in Spark. Works on a copy: ``inferred`` is unchanged."""
+    import copy
+
+    if map_threshold is None or not isinstance(inferred, tuple):
+        return inferred
+
+    def _walk(node: InferredType, top: bool) -> InferredType:
+        if not isinstance(node, tuple):
+            return node
+        if node[0] in ("array", "map"):
+            return (node[0], _walk(node[1], top=False))
+        fields = {name: _walk(child, top=False) for name, child in node[1].items()}
+        if not top and len(fields) > map_threshold and _value_types_agree(fields=fields.values()):
+            objects, total = _struct_stats(node=node)
+            if objects <= 1 or total < RECORD_APPEARANCE_THRESHOLD * len(fields) * objects:
+                return _fold_to_map(value_type=None, fields=fields.values(), map_threshold=map_threshold)
+        return ("struct", fields) + tuple(node[2:])
+
+    return _walk(copy.deepcopy(inferred), top=True)
 
 
 def _struct_stats(node: t.Any) -> t.Tuple[int, int]:
@@ -498,10 +560,14 @@ class JsonSchemaInferrer:
             return sorted(self._schema[1])
         return []
 
+    def finished(self) -> InferredType:
+        """The inferred schema with the MAP rule's whole-input part applied (:func:`finalize_maps`)."""
+        return finalize_maps(inferred=self._schema, map_threshold=self.map_inference_threshold)
+
     def structure(self) -> t.Dict[str, t.Any]:
         """The ``from_json`` structure for the inferred schema, after the
         nesting budget. Raises if no top-level object fields were seen."""
-        budgeted = apply_nesting_budget(inferred=self._schema, max_nested_fields=self.max_nested_fields)
+        budgeted = apply_nesting_budget(inferred=self.finished(), max_nested_fields=self.max_nested_fields)
         if not (isinstance(budgeted, tuple) and budgeted[0] == "struct" and budgeted[1]):
             raise ValueError(
                 "Could not infer any columns: no JSON object with at least one key was seen "
@@ -532,7 +598,26 @@ class JsonSchemaInferrer:
                 for name, child in node[1].items():
                     _walk(child, f"{path}.{name}" if path else name)
 
-        _walk(apply_nesting_budget(inferred=self._schema, max_nested_fields=self.max_nested_fields), "")
+        _walk(apply_nesting_budget(inferred=self.finished(), max_nested_fields=self.max_nested_fields), "")
+        return paths
+
+    def case_collision_fields(self) -> t.List[str]:
+        """Dotted paths of nested objects kept as JSON because two keys differ only in case."""
+        paths: t.List[str] = []
+
+        def _walk(node: InferredType, path: str, top: bool) -> None:
+            if not isinstance(node, tuple):
+                return
+            if node[0] in ("array", "map"):
+                _walk(node[1], path + ("[]" if node[0] == "array" else "{}"), top=False)
+                return
+            if not top and _kept_field_names(inferred=node) is None:
+                paths.append(path)
+                return
+            for name, child in node[1].items():
+                _walk(child, f"{path}.{name}" if path else name, top=False)
+
+        _walk(self.finished(), "", top=True)
         return paths
 
     def collapsed_fields(self) -> t.List[str]:
@@ -543,7 +628,8 @@ class JsonSchemaInferrer:
         def _walk(original: InferredType, budgeted: t.Any, path: str) -> None:
             if isinstance(original, tuple):
                 if budgeted == "JSON" and original[0] in ("struct", "array", "map"):
-                    collapsed.append(path)
+                    if not (original[0] == "struct" and _kept_field_names(inferred=original) is None):
+                        collapsed.append(path)  # (case-colliding keys are reported on their own)
                     return
                 if original[0] == "array" and isinstance(budgeted, list):
                     _walk(original[1], budgeted[0], path + "[]")
@@ -552,7 +638,7 @@ class JsonSchemaInferrer:
                         _walk(child, budgeted.get(name), f"{path}.{name}" if path else name)
 
         try:
-            _walk(self._schema, self.structure(), "")
+            _walk(self.finished(), self.structure(), "")
         except ValueError:
             pass
         return collapsed

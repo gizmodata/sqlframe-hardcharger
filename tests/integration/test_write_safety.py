@@ -388,11 +388,23 @@ class TestSecondReview:
     def test_a_stale_staging_folder_does_not_block_overwrite(self, numbers, three, tmp_path):
         out = tmp_path / "out"
         _client(df=numbers).parquet(str(out))
-        (out / ".sqlframe-hardcharger-staging-0123456789ab").mkdir()
+        stale = out / ".sqlframe-hardcharger-staging-0123456789ab"
+        stale.mkdir()
+        os.utime(stale, (0, 0))  # a killed append's leftover, long ago
 
         _client(df=three).mode("overwrite").parquet(str(out))
 
         assert _rows(folder=out) == 3
+
+    def test_a_live_appends_staging_folder_blocks_overwrite(self, numbers, three, tmp_path):
+        out = tmp_path / "out"
+        _client(df=numbers).parquet(str(out))
+        (out / ".sqlframe-hardcharger-staging-0123456789ab").mkdir()  # just made: may be running
+
+        with pytest.raises(FileExistsError, match="sqlframe-hardcharger-staging"):
+            _client(df=three).mode("overwrite").parquet(str(out))
+
+        assert _rows(folder=out) == 10
 
     def test_ignore_and_append_through_a_symlinked_folder(self, numbers, three, tmp_path):
         real = tmp_path / "real"

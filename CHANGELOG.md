@@ -44,13 +44,16 @@ All notable changes to this project are documented in this file. The format is b
 - **Objects keyed by ids are inferred as MAPs.** Spark's inference unions every key it ever sees;
   an object whose keys are data (ids or dates, a different set in each document, as in many
   MongoDB exports) made that a struct with a field per key, millions of them. Such an object is now
-  inferred as `MAP(VARCHAR, <value type>)` by DuckDB's own rule for `read_json`: more than
-  `mapInferenceThreshold` (default 200) distinct keys, and either the values all have one type
-  (from the first document on, so a small sample gives the same type as the full load) or each
-  key appears on average in fewer than 10% of the non-empty objects seen there. Every object is
-  counted, so a wide record whose fields recur with different types stays a struct, whatever the
-  order of the documents and however many empty objects there are. The top level always gives one
-  column per key. `.option("mapInferenceThreshold", None)` gives Spark's
+  inferred as `MAP(VARCHAR, <value type>)` by DuckDB's rule for `read_json`, with one deliberate
+  difference: more than `mapInferenceThreshold` (default 200) distinct keys, and either each key
+  appears on average in fewer than 10% of the non-empty objects seen there (decided while
+  inferring, which keeps the running schema small), or the values all merge into one type without
+  a conflict (nulls, `""` and integers next to floats agree; decided once on the whole input) and
+  the keys appear in fewer than half of the objects, or the object was seen once. So id-keyed data
+  is a MAP as soon as more than 200 keys have been seen, while a wide record, whose keys are in
+  nearly every object, stays a struct as in Spark even when all its fields share one type (DuckDB
+  would make that a MAP). Every object is counted, so neither the order of the documents nor empty
+  objects change the result, and the top level always gives one column per key. `.option("mapInferenceThreshold", None)` gives Spark's
   struct-per-key schema back. With the option off, the inferred schema equals PySpark 4.3's on a
   differential fuzz of 400 files (800 comparisons), empty strings and empty objects included,
   except where nested keys differ only in case (`a` and `A`): a DuckDB struct can't hold both, so

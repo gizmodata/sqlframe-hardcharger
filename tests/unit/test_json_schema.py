@@ -211,10 +211,28 @@ class TestMapInference:
         assert inferrer.map_fields() == []
         assert len(inferrer.structure()["wide"]) == 300
 
-    def test_wide_object_whose_values_share_one_type_is_a_map_as_in_duckdb(self):
-        # DuckDB's second path: over 200 keys whose values all have one type, any number of objects.
+    def test_wide_record_whose_values_share_one_type_stays_a_struct_like_spark(self):
+        # Its keys are in every object: a record, not ids (DuckDB would make it a MAP; Spark doesn't).
         inferrer = infer(*({"id": n, "wide": {f"field_{i}": i for i in range(300)}} for n in range(5)))
-        assert inferrer.structure()["wide"] == "MAP(VARCHAR, BIGINT)"
+        assert len(inferrer.structure()["wide"]) == 300
+        # Seen once, there is no telling a record from ids: DuckDB's MAP.
+        assert infer({"wide": {f"field_{i}": i for i in range(300)}}).structure()["wide"] == "MAP(VARCHAR, BIGINT)"
+
+    @pytest.mark.parametrize("odd", ["null", "empty", "text"])
+    def test_one_blank_or_text_record_never_folds_a_wide_mixed_struct(self, odd):
+        record = mixed_record()
+        blank = {k: {"null": None, "empty": "", "text": "t"}[odd] for k in record}
+        for docs in ([{"wide": record}] * 20 + [{"wide": blank}], [{"wide": blank}] + [{"wide": record}] * 20):
+            inferrer = infer(*docs)
+            assert inferrer.map_fields() == []
+            assert isinstance(inferrer.structure()["wide"], dict)
+
+    def test_top_level_with_more_columns_than_the_threshold(self):
+        same_type = infer(*({f"c{i}": f"v{i}" for i in range(250)} for _ in range(3)))
+        assert len(same_type.structure()) == 250
+        mixed = mixed_record(width=250)
+        with_nulls = infer(mixed, mixed, dict.fromkeys(mixed))
+        assert len(with_nulls.structure()) == 250
 
     def test_wide_object_with_optional_keys_stays_a_struct(self):
         # 250 known keys, each document has a different 200 of them: the union never doubles.
@@ -268,6 +286,21 @@ class TestMapInference:
             assert inferrer.map_fields() == ["details.attribute"], documents
         one = infer(id_keyed_document(form_id="f0", keys=250))
         assert one.map_fields() == ["details.attribute"]
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            lambda i, n: {"name": f"a{i}", "value": None if i % 3 else "x"},
+            lambda i, n: {"name": f"a{i}", "value": "" if i % 3 else "x"},
+            lambda i, n: {"name": f"a{i}", "value": 1.5 if i % 2 else 2},
+            lambda i, n: None if i % 4 == 0 else i,
+        ],
+        ids=["some-null", "some-empty", "int-and-float", "scalars-some-null"],
+    )
+    def test_small_id_keyed_samples_with_ordinary_values_fold(self, value):
+        for documents in (3, 6):
+            docs = [{"m": {f"f{n}_a{i}": value(i, n) for i in range(80)}} for n in range(documents)]
+            assert infer(*docs).map_fields() == ["m"], documents
 
     def test_mixed_value_types_fold_only_when_keys_are_rare(self):
         # Ids as keys with values of differing types: DuckDB's appearance rule (under 10%).

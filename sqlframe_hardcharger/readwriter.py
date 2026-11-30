@@ -606,6 +606,13 @@ class HardchargerDataFrameReader(
                         inferrer.map_inference_threshold,
                         ", ".join(map_fields[:20]) + (" ..." if len(map_fields) > 20 else ""),
                     )
+                case_collisions = inferrer.case_collision_fields()
+                if case_collisions:
+                    logger.warning(
+                        "JSON objects whose keys differ only in case are kept as JSON text (a DuckDB struct "
+                        "can't hold both; query them with get_json_object()): %s",
+                        ", ".join(case_collisions[:20]) + (" ..." if len(case_collisions) > 20 else ""),
+                    )
                 collapsed = inferrer.collapsed_fields()
                 if collapsed:
                     logger.warning(
@@ -715,8 +722,10 @@ _CLIENT_WRITE_HARMLESS_FILES = {".DS_Store", "desktop.ini", "Thumbs.db", "_metad
 # A URL: a scheme of two or more letters (so a Windows drive letter isn't one) and a slash
 # ("s3://...", "dbfs:/..."); "run:1/out" is a relative path.
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:/")
-# Folders this writer leaves inside a target when a process dies mid-append.
+# Folders this writer leaves inside a target when a process dies mid-append. One younger than
+# this may belong to an append still running elsewhere, so it isn't taken as a leftover.
 _CLIENT_WRITE_OWN_FOLDERS = re.compile(r"^\.sqlframe-hardcharger-staging-[0-9a-f]+$")
+_CLIENT_WRITE_STALE_SECONDS = 3600
 
 # How much of a result a client-side write fetches at a time, estimated from each row's size as
 # text. The server sizes result batches by rows only (result_batch_rows, 122,880 by default),
@@ -805,7 +814,11 @@ def _foreign_entries(folder: str) -> t.List[str]:
         own = (
             entry.is_file(follow_symlinks=False)
             and (_CLIENT_WRITE_OWN_FILES.match(entry.name) or entry.name in _CLIENT_WRITE_HARMLESS_FILES)
-        ) or (entry.is_dir(follow_symlinks=False) and bool(_CLIENT_WRITE_OWN_FOLDERS.match(entry.name)))
+        ) or (
+            entry.is_dir(follow_symlinks=False)
+            and bool(_CLIENT_WRITE_OWN_FOLDERS.match(entry.name))
+            and time.time() - entry.stat(follow_symlinks=False).st_mtime > _CLIENT_WRITE_STALE_SECONDS
+        )
         if not own:
             foreign.append(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else ""))
     return sorted(foreign)
@@ -1121,7 +1134,10 @@ class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "Har
 
         The file write is checked before anything changes, the DataFrame is evaluated once (the
         table and the files hold the same rows), and ``mode("ignore")`` with an existing table
-        writes nothing. SQLFrame ignores ``.format(...)`` and ``.option("path", ...)`` here, so
+        writes nothing. Client-side, the files are written to a staging folder before the table
+        statement and moved into place after it (dropped if the statement fails; if the final
+        move fails, the error says the table was already saved). Files the server writes are
+        written before the table statement, so if that statement fails, the new file stays. SQLFrame ignores ``.format(...)`` and ``.option("path", ...)`` here, so
         ``df.write.format("parquet").option("path", p).saveAsTable(t)`` used to save the table
         and silently write no files.
         """
@@ -1194,7 +1210,13 @@ class HardchargerDataFrameWriter(_BaseDataFrameWriter["HardchargerSession", "Har
                     _abort_client_side_write(staged=staged)
                 raise
             if staged is not None:
-                _commit_client_side_write(staged=staged)
+                try:
+                    _commit_client_side_write(staged=staged)
+                except BaseException as failure:
+                    raise RuntimeError(
+                        f"Table {name} was saved ({write_mode}), but moving its files into {staged.plan.path} "
+                        f"failed: {failure!r}. Don't simply retry an append: the table already has the rows."
+                    ) from failure
                 logger.info("Wrote %d row(s) of table %s to %s client-side", staged.rows, name, staged.plan.path)
         finally:
             with contextlib.suppress(Exception):

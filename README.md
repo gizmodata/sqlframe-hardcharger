@@ -238,13 +238,15 @@ spark.read.csv("people.csv", header=True, inferSchema=True).show()
   while they upload.
 - **Objects keyed by ids become MAPs.** An object whose keys are data rather than field names
   (ids or dates as keys, a different set in every document, as in many MongoDB exports) is
-  inferred as `map<string, ...>` by DuckDB's own rule for `read_json`: more than
-  `mapInferenceThreshold` (default 200) distinct keys under it, and either the values all have one
-  type (any number of documents, one included) or each key appears on average in fewer than 10%
-  of the (non-empty) objects seen there. Spark would make one struct field per key ever seen,
-  which grows with every document and makes inference quadratic. A wide record whose fields recur
-  with different types stays a struct, and empty objects change nothing. To pin a column's type in
-  a pipeline, pass a schema.
+  inferred as `map<string, ...>`, by DuckDB's rule for `read_json`: more than
+  `mapInferenceThreshold` (default 200) distinct keys under it, and either each key appears on
+  average in fewer than 10% of the (non-empty) objects seen there, or the values all merge into one
+  type and the keys appear in fewer than half of the objects (or the object was seen once). Spark
+  would make one struct field per key ever seen, which grows with every document and makes
+  inference quadratic. A wide record, whose keys are in nearly every object, stays a struct as in
+  Spark (DuckDB would make one whose fields share a type a MAP); empty objects and the order of
+  the documents change nothing; the top level always gives one column per key. To pin a column's
+  type in a pipeline, pass a schema.
   `.option("mapInferenceThreshold", None)` turns MAPs off, and then the schema is Spark's (checked
   against PySpark 4.3 on a differential fuzz, empty strings and `{}` included: `""` infers as a
   null, a field that is only ever `{}` is dropped), except that an object whose keys differ only

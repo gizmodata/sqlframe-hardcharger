@@ -40,10 +40,12 @@ Philip's go-ahead. Hardcharger work stays here, not in the sqlframe-gizmosql rep
   `from_json` (lenient); `CAST(json AS STRUCT(...))` errors on a missing key. JSON reads must
   stream, never accumulate documents.
 - JSON inference must stay linear in the number of documents below the top level: an object
-  whose keys are data folds to a MAP by DuckDB's rule (over `mapInferenceThreshold` keys, and
-  values of one type or keys in under 10% of the non-empty objects; `_should_fold`, from the
-  object and appearance counts each struct node carries; merges update the running schema in
-  place, and every object is counted: no shortcut for equal structs).
+  whose keys are data folds to a MAP. While inferring, only DuckDB's appearance path applies
+  (over `mapInferenceThreshold` keys in under 10% of the non-empty objects; `_should_fold`), which
+  bounds the running schema; the agreeing-values path is decided once on the whole input
+  (`finalize_maps`, never the top level, and only for keys in under half of the objects, so wide
+  records stay structs as in Spark). Merges update the running schema in place; every object is
+  counted (no shortcut for equal structs).
   One sparse or `{}` object must never fold a struct, and document order must not matter. With
   the threshold off the schema must equal PySpark's (`""` is a null, `{}`-only fields drop).
 - `clientSideWrite` must never delete what it didn't make: overwrite replaces only folders of
